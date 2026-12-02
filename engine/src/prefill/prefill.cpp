@@ -127,6 +127,7 @@ bool ple_batch_enabled() {
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <set>
 #include <deque>
 #include <map>
 #include <string>
@@ -904,6 +905,18 @@ inline bool bf16x2(bool f16_io) { return bf16x2_mode(f16_io) != 0; }
 // behind them.  The same bytes land in the same rows before the next stage's first kernel: exact.  No device memory;
 // the events and the existing two pinned buffers per stage only.
 static constexpr int kHandPiecesMax = 16;
+// STRATA_SPLIT_P2P=0: the layer split's chunk hand-off goes through pinned host RAM even between
+// cards that can reach each other.  Default: take the peer route when cudaDeviceCanAccessPeer says
+// both ways can.  What a hop costs is its two host round trips and the host sync between them, not
+// the bytes: 128 KB across this box's NVLink pair is 7.7 us against 41.9 us through host RAM.
+static bool split_p2p_requested() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SPLIT_P2P");
+        return v == nullptr || (v[0] != 0 && v[0] != 48);   // 48 = the digit zero
+    }();
+    return on;
+}
+
 static int handoff_pipe_pieces() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_HANDOFF_PIPE");
@@ -7750,7 +7763,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             float* h = m.hand[hand_buf_];
             const int hp = m.hand_pieces;
             bool p2p_stage = false;
-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+            if (hp == 0 && split_p2p_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
                 next_->impl_->R != nullptr && T <= next_->impl_->T) {
                 int can01 = 0, can10 = 0;
                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
@@ -7767,6 +7780,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
                                 (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
                 }
+            }
+            if (p2p_stage) {
+                static std::set<std::pair<int, int>> p2p_logged;
+                if (p2p_logged.insert({m.device, next_->impl_->device}).second)
+                    std::fprintf(stderr, "strata prefill: the layer split hand-off GPU%d -> GPU%d is peer-to-peer "
+                                         "(STRATA_SPLIT_P2P=0: the host route)\n", m.device, next_->impl_->device);
             }
             if (hp > 0) {
                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the

@@ -25,13 +25,17 @@
 #include <thread>
 #if FNX_HIP
 #include "hip/peer.h"
-#include "hip/rccl.h"
 #endif
+#include "hip/rccl.h"
+#include "../../dsv41/ds4_gguf_cpu.hpp"
+#include <atomic>
 
 namespace fnx {
 
 
-Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
+    max_ctx = max_ctx_;
+    lanes = 1;
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -70,11 +74,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
-        double ratio = 1e9;
-        for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
-        ctx_pages = (int) (ctx_pages * ratio);
-    }
     int n_pages = ctx_pages + extra_pages;
     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
@@ -110,6 +109,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                              pick.rows, pick.pass, free_min >> 20, kv_max >> 20, arena_max >> 20);
         }
 #endif
+        rows = 1024;
+        pf_pass_pick_ = 2;
         const long long pf_rows = env_int("FNX_PF_ROWS", rows);
         if (pf_rows < MAXT || pf_rows > 8192 || pf_rows % MAXT)
             throw std::runtime_error("FNX_PF_ROWS: a multiple of " + std::to_string(MAXT) + " from " + std::to_string(MAXT) + " to 8192, got " + std::to_string(pf_rows));
@@ -148,6 +149,48 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     auto pxalloc = [&](size_t bytes) -> void* {
         void* p = nullptr;
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
+        ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
+        own_dev(p);
+        return p;
+    };
+#else
+    if (NCARD > 1 && env_int("FNX_PEER", 1) != 0) {
+        bool all_ok = true;
+        for (int i = 0; i < NCARD; ++i) {
+            ck(cudaSetDevice(m.cards[i].dev), "cudaSetDevice");
+            for (int j = 0; j < NCARD; ++j) {
+                if (i == j) continue;
+                int can = 0;
+                ck(cudaDeviceCanAccessPeer(&can, m.cards[i].dev, m.cards[j].dev), "cudaDeviceCanAccessPeer");
+                if (!can) { all_ok = false; break; }
+                cudaError_t pe = cudaDeviceEnablePeerAccess(m.cards[j].dev, 0);
+                if (pe == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); }
+                else if (pe != cudaSuccess) { all_ok = false; break; }
+            }
+            if (!all_ok) break;
+        }
+        if (all_ok) {
+            peer_on = true;
+            peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+            std::vector<int> devs;
+            for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, true, [&](std::string& why) {
+                std::shared_ptr<RcclState> st;
+                if (!rccl_open(devs, st, why)) return false;
+                rccl_ = st;
+                return true;
+            });
+            if (!rd.line.empty()) std::fprintf(stderr, "fnx: %s\n", rd.line.c_str());
+            rccl_on_ = rd.use;
+            pf_peer_ = !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
+            std::fprintf(stderr, "fnx: CUDA NVLink P2P enabled (peer_parts=%d, nccl_on=%d, pf_peer=%d)\n", peer_parts, (int) rccl_on_, (int) pf_peer_);
+        } else {
+            std::fprintf(stderr, "fnx: CUDA P2P unavailable, falling back to host exchange%c", 10);
+        }
+    }
+    auto pxalloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        ck(cudaMalloc(&p, bytes), "FNX_PEER: CUDA device allocation failed");
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
         own_dev(p);
         return p;
@@ -278,25 +321,226 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
-        b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT));
-        b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT));
+        b->ring.in = peer_on ? (unsigned long long*) pxalloc(ring_in_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_in_words(MAXT));
+        b->ring.ag = peer_on ? (unsigned long long*) pxalloc(ring_ag_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_ag_words(MAXT));
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-#if FNX_HIP
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
-#else
-        b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
-#endif
         b->att_ring.err = b->ring.err;
+        if (env_int("FNX_CPU_MOE", 0) != 0 && !w.cpu_host_gu.empty()) {
+            CpuMoeBox* hbox = nullptr;
+            CpuMoeBox* dbox = nullptr;
+            ck(cudaHostAlloc((void**) &hbox, sizeof(CpuMoeBox), cudaHostAllocMapped), "cpu_box alloc");
+            std::memset(hbox, 0, sizeof(CpuMoeBox));
+            ck(cudaHostGetDevicePointer((void**) &dbox, (void*) hbox, 0), "cpu_box dev ptr");
+            b->cpu_box = hbox;
+            b->d_cpu_box = dbox;
+            const int n_threads = std::max(1, std::min(24, (int) env_int("FNX_CPU_THREADS", 8)));
+            const int ff_slice = w.ff1 - w.ff0;
+            std::vector<strata::ds4::gguf::IqCpu> fmts((size_t) NL);
+            std::vector<bool> fmt_ok((size_t) NL, false);
+            for (int ll = 0; ll < NL; ++ll) {
+                std::string ferr;
+                if (strata::ds4::gguf::gg_cpu_fmt((int) w.L[(size_t) ll].gu_e.type, (int) w.L[(size_t) ll].down_e.type, N, ff_slice, fmts[(size_t) ll], ferr)) {
+                    fmt_ok[(size_t) ll] = true;
+                } else if (c == 0 && ll == 0) {
+                    std::fprintf(stderr, "fnx: CPU MoE fmt warning: %s%c", ferr.c_str(), 10);
+                }
+            }
+            std::fprintf(stderr, "fnx: card %d CPU Hybrid TP worker started (%d threads, ff_slice=%d)%c", c, n_threads, ff_slice, 10);
+            struct PersistentPool {
+                std::atomic<unsigned long long> phase1_id{0};
+                std::atomic<unsigned long long> phase2_id{0};
+                std::atomic<int> next_gu_task{0};
+                std::atomic<int> next_dn_task{0};
+                std::atomic<int> p1_done{0};
+                std::atomic<int> p2_done{0};
+                int total_items = 0;
+                int layer = 0;
+                int n_miss = 0;
+                int T = 1;
+                int gu_chunks_per_item = 1;
+                int dn_chunks_per_item = 1;
+                int slot_offsets[MAXT * TOPK + 1];
+                alignas(64) uint8_t shared_act[MAXT][65536];
+                alignas(64) float shared_ff[MAXT * TOPK][4096];
+                alignas(64) uint8_t shared_hq[MAXT * TOPK][65536];
+            };
+            auto* ppool = new PersistentPool();
+            std::memset(ppool->slot_offsets, 0, sizeof(ppool->slot_offsets));
+            constexpr int GU_STEP = 64;
+            constexpr int DN_STEP = 128;
+            for (int tid = 0; tid < n_threads; ++tid) {
+                std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, GU_STEP, DN_STEP]() {
+                    unsigned long long my_p1 = 0;
+                    unsigned long long my_p2 = 0;
+                    long long idle_spins = 0;
+                    while (true) {
+                        unsigned long long p1 = ppool->phase1_id.load(std::memory_order_acquire);
+                        if (p1 == my_p1) {
+                            if (++idle_spins > 500000000LL) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            } else {
+                                #if defined(__x86_64__)
+                                __builtin_ia32_pause();
+                                #endif
+                            }
+                            continue;
+                        }
+                        idle_spins = 0;
+                        my_p1 = p1;
+                        const int l = ppool->layer;
+                        const int n_miss = ppool->n_miss;
+                        const int total_items = ppool->total_items;
+                        const int gu_chunks = ppool->gu_chunks_per_item;
+                        const int total_gu_tasks = total_items * gu_chunks;
+                        if (l >= 0 && l < NL && n_miss > 0 && fmt_ok[(size_t) l]) {
+                            const auto& fmt = fmts[(size_t) l];
+                            const size_t half_gu = w.L[(size_t) l].gu_e_stride / 2;
+                            while (true) {
+                                int task = ppool->next_gu_task.fetch_add(1, std::memory_order_relaxed);
+                                if (task >= total_gu_tasks) break;
+                                const int idx = task / gu_chunks;
+                                const int c_idx = task % gu_chunks;
+                                const int r0 = c_idx * GU_STEP;
+                                const int r1 = std::min(ff_slice, r0 + GU_STEP);
+                                int m = 0;
+                                while (m + 1 < n_miss && ppool->slot_offsets[m + 1] <= idx) ++m;
+                                const int s = idx - ppool->slot_offsets[m];
+                                const int exp_id = hbox->miss_w[m];
+                                const int tok_y = hbox->miss_y[m][s];
+                                const size_t g_idx = (size_t) l * NEXP + exp_id;
+                                const uint8_t* gate_ptr = (const uint8_t*) w.cpu_host_gu[g_idx];
+                                const uint8_t* up_ptr = gate_ptr + half_gu;
+                                if (gate_ptr) {
+                                    const void* acts[1] = {ppool->shared_act[tok_y]};
+                                    float* ffs[1] = {ppool->shared_ff[idx]};
+                                    strata::ds4::gguf::gg_cpu_gate_up(fmt, gate_ptr, up_ptr, acts, 1, ffs, r0, r1, 0.0f);
+                                }
+                            }
+                        }
+                        ppool->p1_done.fetch_add(1, std::memory_order_release);
+
+                        // Wait for Phase 2 (Down projection across all threads)
+                        while (ppool->phase2_id.load(std::memory_order_acquire) == my_p2) {
+                            #if defined(__x86_64__)
+                            __builtin_ia32_pause();
+                            #endif
+                        }
+                        my_p2 = ppool->phase2_id.load(std::memory_order_relaxed);
+                        const int dn_chunks = ppool->dn_chunks_per_item;
+                        const int total_dn_tasks = total_items * dn_chunks;
+                        if (l >= 0 && l < NL && n_miss > 0 && fmt_ok[(size_t) l]) {
+                            const auto& fmt = fmts[(size_t) l];
+                            while (true) {
+                                int task = ppool->next_dn_task.fetch_add(1, std::memory_order_relaxed);
+                                if (task >= total_dn_tasks) break;
+                                const int idx = task / dn_chunks;
+                                const int c_idx = task % dn_chunks;
+                                const int c0 = c_idx * DN_STEP;
+                                const int c1 = std::min(N, c0 + DN_STEP);
+                                int m = 0;
+                                while (m + 1 < n_miss && ppool->slot_offsets[m + 1] <= idx) ++m;
+                                const int exp_id = hbox->miss_w[m];
+                                const size_t g_idx = (size_t) l * NEXP + exp_id;
+                                const uint8_t* down_ptr = (const uint8_t*) w.cpu_host_dn[g_idx];
+                                float* out_p = hbox->y_out + (size_t) idx * N;
+                                if (down_ptr) {
+                                    const void* hqs[1] = {ppool->shared_hq[idx]};
+                                    float* outs[1] = {out_p};
+                                    strata::ds4::gguf::gg_cpu_down(fmt, down_ptr, hqs, 1, outs, c0, c1);
+                                } else {
+                                    std::memset(out_p + c0, 0, (size_t) (c1 - c0) * sizeof(float));
+                                }
+                            }
+                        }
+                        ppool->p2_done.fetch_add(1, std::memory_order_release);
+                    }
+                }).detach();
+            }
+            std::thread([hbox, &w, fmts, fmt_ok, ff_slice, ppool, n_threads, GU_STEP, DN_STEP]() {
+                unsigned long long last_seq = 0;
+                long long mgr_spins = 0;
+                while (true) {
+                    unsigned long long cur = *(volatile const unsigned long long*) &hbox->req_seq;
+                    if (cur == last_seq) {
+                        if (++mgr_spins > 500000000LL) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        } else {
+                            #if defined(__x86_64__)
+                            __builtin_ia32_pause();
+                            #endif
+                        }
+                        continue;
+                    }
+                    mgr_spins = 0;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    const int n_miss = hbox->n_miss;
+                    const int l = hbox->layer;
+                    const int T_cur = std::max(1, std::min(MAXT, hbox->T));
+                    if (n_miss > 0 && l >= 0 && l < NL && fmt_ok[(size_t) l]) {
+                        const auto& fmt = fmts[(size_t) l];
+                        ppool->layer = l;
+                        ppool->n_miss = n_miss;
+                        ppool->T = T_cur;
+                        ppool->slot_offsets[0] = 0;
+                        bool tok_used[MAXT] = {};
+                        for (int m = 0; m < n_miss; ++m) {
+                            ppool->slot_offsets[m + 1] = ppool->slot_offsets[m] + hbox->miss_n[m];
+                            for (int s = 0; s < hbox->miss_n[m]; ++s) {
+                                int ty = hbox->miss_y[m][s];
+                                if (ty >= 0 && ty < T_cur) tok_used[ty] = true;
+                            }
+                        }
+                        for (int ty = 0; ty < T_cur; ++ty) {
+                            if (tok_used[ty]) {
+                                strata::ds4::gguf::gg_cpu_quant(fmt.gu_act, hbox->x_in + (size_t) ty * N, N, ppool->shared_act[ty]);
+                            }
+                        }
+                        const int total_items = ppool->slot_offsets[n_miss];
+                        ppool->total_items = total_items;
+                        ppool->gu_chunks_per_item = (ff_slice + GU_STEP - 1) / GU_STEP;
+                        ppool->dn_chunks_per_item = (N + DN_STEP - 1) / DN_STEP;
+
+                        // Launch Phase 1 (Parallel Gate/Up across all threads)
+                        ppool->next_gu_task.store(0, std::memory_order_relaxed);
+                        ppool->p1_done.store(0, std::memory_order_relaxed);
+                        ppool->phase1_id.fetch_add(1, std::memory_order_release);
+                        while (ppool->p1_done.load(std::memory_order_acquire) < n_threads) {
+                            #if defined(__x86_64__)
+                            __builtin_ia32_pause();
+                            #endif
+                        }
+
+                        // Quantize intermediate ff_slice for each item
+                        for (int idx = 0; idx < total_items; ++idx) {
+                            strata::ds4::gguf::gg_cpu_quant(fmt.d_act, ppool->shared_ff[idx], ff_slice, ppool->shared_hq[idx]);
+                        }
+
+                        // Launch Phase 2 (Parallel Down across all threads)
+                        ppool->next_dn_task.store(0, std::memory_order_relaxed);
+                        ppool->p2_done.store(0, std::memory_order_relaxed);
+                        ppool->phase2_id.fetch_add(1, std::memory_order_release);
+                        while (ppool->p2_done.load(std::memory_order_acquire) < n_threads) {
+                            #if defined(__x86_64__)
+                            __builtin_ia32_pause();
+                            #endif
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    *(volatile unsigned long long*) &hbox->done_seq = cur;
+                    last_seq = cur;
+                }
+            }).detach();
+        }
         cb_.push_back(b);
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
-    std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
-                         "no peer probe, IOMMU and BAR1 checks skipped\n");
+    std::fprintf(stderr, "fnx: NVLink P2P Direct Exchange build: cards exchange directly through device memory over NVLink bridge (P2P=%s)%c", peer_on ? "ON" : "OFF", 10);
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
@@ -953,7 +1197,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
+                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -973,6 +1217,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+    if (b.d_cpu_box) cpu_moe_merge(b.d_cpu_box, b.part, b.st);
     RingMoe m;
     m.part = b.part;
     m.topw = b.topw;

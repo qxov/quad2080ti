@@ -414,12 +414,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
-    std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
+    const int max_k = env_int("FNX_SPEC_DRAFTS", 0) > 0 ? std::min(K_, (int) env_int("FNX_SPEC_DRAFTS", K_)) : K_;
+    const double DRAFT_ROW_MS = (env_int("FNX_CPU_MOE", 0) != 0) ? 4.5 : 1.3;
+    constexpr double ROUND_MS = 11.2, DRAFT_CALL_MS = 0.65, DECAY = 0.90;
+    std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.5);
     auto chain_len = [&](double call_ms) {
-        int best = K_;
+        int best = max_k;
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
-        for (int k = 1; k <= K_; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
+        for (int k = 1; k <= max_k; ++k) {
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
             const double rate = expect / (ROUND_MS + k * DRAFT_ROW_MS + std::max(0, k - 1) * call_ms);
             if (rate > best_rate) best_rate = rate, best = k;
@@ -463,6 +465,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // drafts that would run past the context are cut; a window must fit at least its first row
         const int room = e_.max_ctx() - e_.pos() - 1;
         if (room < 0) break;
+        const int max_spec = (int) env_int("FNX_SPEC_DRAFTS", 3);
+        if ((int) drafts.size() > max_spec) drafts.resize((size_t) max_spec), qs.resize((size_t) max_spec);
         if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
         std::vector<int> rows{x};
         rows.insert(rows.end(), drafts.begin(), drafts.end());

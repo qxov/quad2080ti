@@ -16,7 +16,7 @@ namespace fnx {
 // minor: the card's
 inline void require_card_arch(int dev, const std::string& name, int major, int minor, int arch) {
     const int cc = major * 10 + minor;
-    if (cc != arch)
+    if (cc != arch && !(arch == 70 && cc == 75) && !(arch == 86 && cc == 89))
         throw std::runtime_error("card " + std::to_string(dev) + " (" + name + ") is compute capability " + std::to_string(major) + "." +
                                  std::to_string(minor) + " and this build is for sm_" + std::to_string(arch) +
                                  ": rebuild with make ARCH=" + std::to_string(cc) + " (the Makefile says if it builds for that one)");

@@ -1,7 +1,7 @@
 // RCCL for the prompt path's chunk sums (AMD, FNX_PF_RCCL=1 behind a passed peer probe): loaded at run time with dlopen, never linked, so a missing library can only mean
 // "the host exchange for the prompt sums, one plain line" and the engine starts exactly as before. CPU only (no HIP header: a stream is an opaque pointer), so
 // tools/rccl_policy_test.cpp holds the loader and the decision to their rules without a card. The library comes with the standard AMD Linux install (setup.py installs the
-// rocm[libraries] wheel: librccl.so.1, BSD-3-clause text from NVIDIA with AMD modifications, in share/doc/rccl/LICENSE.txt of the SDK); we do not copy or ship it.
+// rocm[libraries] wheel: /home/username/nccl-install/lib/libnccl.so, BSD-3-clause text from NVIDIA with AMD modifications, in share/doc/rccl/LICENSE.txt of the SDK); we do not copy or ship it.
 // The six functions and the two enum values are RCCL's (rccl.h: ncclSum = 0, ncclFloat16 = 6, ncclFloat32 = 7, ncclSuccess = 0).
 #pragma once
 
@@ -40,7 +40,7 @@ inline bool rccl_load(RcclApi& api, const std::string& path, std::string& why) {
     return false;
 #else
     const char* over = std::getenv("FNX_RCCL_LIB");
-    const std::string lib = over && *over ? over : (path.empty() ? "librccl.so.1" : path);
+    const std::string lib = over && *over ? over : (path.empty() ? "/home/username/nccl-install/lib/libnccl.so" : path);
     api.handle = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!api.handle) {
         const char* e = dlerror();

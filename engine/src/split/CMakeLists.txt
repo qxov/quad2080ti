@@ -77,6 +77,7 @@ set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
     ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+list(APPEND _sp_engine ${_sp}/../dsv41/ds4_gguf_cpu.cpp ${_sp}/../dsv41/ds4_gg_cpu.cpp ${_sp}/../dsv41/vendor/exl3_cpu.cpp)   # the TP patch: the CPU MoE lane uses the DeepSeek GGUF helpers (deleted upstream e5806740a, restored from history)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()

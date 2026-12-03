@@ -142,6 +142,12 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17)
+  if(TARGET strata_quant)
+    # FNX_CPU_MOE: the CPU MoE lane computes the GGUF block experts (ds4_gg_cpu.cpp) through Strata's quant layer, the
+    # same arithmetic as the main engine's CPU experts; without the define that file is a stub that refuses every type
+    target_compile_definitions(${_t} PRIVATE STRATA_DSV41_TQ_CPU=1 STRATA_OWN_CPU_QUANT=1)
+    target_link_libraries(${_t} PRIVATE strata_quant)
+  endif()
   find_package(Threads REQUIRED)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)

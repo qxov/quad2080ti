@@ -1,6 +1,6 @@
 # TP over NVLink: the community strata-split patch on four 2080 Ti
 
-Branch `split-tp-patch`, on top of `feature/split-p2p` (upstream v0.1.71).
+Branch `split-tp-compat`, on top of `feature/split-p2p` (upstream v0.1.71).
 Two commits: the community patch (+ the dsv41 CPU helpers it needs), and this repo's
 ring-aware fixes + the TP2/TP4 run scripts.
 
@@ -83,3 +83,36 @@ link (check the per-pair table against the bridges) - it still runs, at host-exc
 - `--split-engine on` is not automatic for four NVIDIA cards; the configs below set the exe
   directly, which bypasses the decision.
 - The engine prints `4 cards builds ... not validated on hardware` (upstream caveat, unchanged).
+## The vanilla option set on the split engine
+
+`terminal/strata-iq3_s-tp4.json.qxov` (the full main-engine configuration) carries options the
+split engine has no identical knob for. Rather than drop them, `sfnx`'s argument parser maps each
+one onto the split's own setting, so one config drives either engine; every mapping prints what it
+set on stderr at start:
+
+| main-engine option | what the split does |
+| --- | --- |
+| `--prefill-pipe R` (R > 1) | `FNX_PF_ROWS` = R rounded to a multiple of 16, clamped 16..8192 |
+| `--prefill N` (a number) | `FNX_PF_ROWS` = N (same rounding); `--prefill auto` leaves the split's free-VRAM sizing |
+| `--pipeline-windows 0` | `FNX_PF_OVERLAP=0` (the prompt ring's chunk sums stop overlapping the compute) |
+| `--pipeline-windows 1/2` | inherent: in tensor parallel every card runs every stage of every prompt chunk and decode window, so there are no stages to pipeline |
+| `--kv int8` / `--kv fp16` | `FNX_KV8=1` / `FNX_KV8=0` |
+| `--pool-workers N` | `FNX_CPU_THREADS` = min(N, 24) (the CPU MoE lane's clamp) |
+| `--conversation-cache-slots N` | `FNX_CACHE_SLOTS=N`: cap the parked conversations, LRU-evicted |
+| `--conversation-cache-min-tokens N` | `FNX_PARK_MIN=N`: a conversation shorter than N is re-read instead of parked |
+| `--conversation-cache-park-gain N` | `FNX_PARK_GAIN=N`: skip a park that a new copy would supersede by fewer than N tokens |
+
+The three `FNX_PARK_*`/`FNX_CACHE_SLOTS` knobs are read by the split's conversation cache
+(`src/session.cpp`); their defaults keep the old behaviour (park from 1024 tokens, no gain
+threshold, no slot cap). `--conversation-cache-mib` was already the split's `--conversation-cache-mib`.
+
+Options the split genuinely has no counterpart for are still accepted, each with one accurate
+line: `--pack`, `--ple-gguf`, `--ple-io`, `--expert-profile`, `--expert-cache` (every expert slice
+is resident in the tensor split), `--kv-resident` (the whole K/V pool is in VRAM, sized from the
+cards' free memory), `--spec-min-p` (the window grows by `FNX_SPEC_DRAFTS`), `--adapt-*` (placement
+is static).
+
+`FNX_CPU_MOE=1` (the CPU MoE lane for spilled experts) is built from `dsv41/ds4_gg_cpu.cpp` with
+`STRATA_DSV41_TQ_CPU`/`STRATA_OWN_CPU_QUANT` and links `strata_quant`: the same quant layer the main
+engine's CPU experts use. With `FNX_EXPERT_RAM_GIB=off` (all 48.82 GiB of TP4 experts resident in
+59.41 GiB) the lane is never entered.

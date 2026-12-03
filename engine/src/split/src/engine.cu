@@ -163,15 +163,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         // only ring neighbours; the a2a kernels and the pushed pk path touch every pair and stay off unless
         // the mesh is whole).
         bool edge[NCARD][NCARD] = {};
+        int canres[NCARD][NCARD] = {}, enres[NCARD][NCARD] = {};
         bool all_ok = true;
-        for (int i = 0; i < NCARD && all_ok; ++i) {
+        for (int i = 0; i < NCARD; ++i) {
             ck(cudaSetDevice(m.cards[i].dev), "cudaSetDevice");
             for (int j = 0; j < NCARD; ++j) {
                 if (i == j) continue;
                 int can = 0;
                 ck(cudaDeviceCanAccessPeer(&can, m.cards[i].dev, m.cards[j].dev), "cudaDeviceCanAccessPeer");
+                canres[i][j] = can;
                 if (!can) continue;
                 cudaError_t pe = cudaDeviceEnablePeerAccess(m.cards[j].dev, 0);
+                enres[i][j] = (int) pe;
                 if (pe == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
                 else if (pe != cudaSuccess) continue;
                 edge[i][j] = true;
@@ -179,6 +182,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             }
         }
         fullmesh_ = all_ok;
+        std::string tbl = "fnx: P2P probe (devs";
+        for (int c = 0; c < NCARD; ++c) tbl += " " + std::to_string(m.cards[c].dev);
+        tbl += "):";
+        for (int i = 0; i < NCARD; ++i)
+            for (int j = 0; j < NCARD; ++j) {
+                if (i == j) continue;
+                tbl += " " + std::to_string(m.cards[i].dev) + ">" + std::to_string(m.cards[j].dev) + "=";
+                if (edge[i][j]) tbl += "on";
+                else if (!canres[i][j]) tbl += "no";
+                else tbl += std::string("err:") + cudaGetErrorString((cudaError_t) enres[i][j]);
+            }
+        std::fprintf(stderr, "%s%c", tbl.c_str(), 10);
         bool ring_ok = true;
         for (int c = 0; c < NCARD; ++c)
             if (!edge[c][(c + 1) % NCARD] || !edge[(c + 1) % NCARD][c]) ring_ok = false;

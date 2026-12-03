@@ -79,6 +79,31 @@ Args parse_args(int argc, char** argv) {
             if (i + 1 >= argc) throw std::runtime_error(k + " needs a value");
             return argv[++i];
         };
+        auto env_set = [](const char* name, const std::string& v) {
+#ifdef _WIN32
+            _putenv_s(name, v.c_str());
+#else
+            ::setenv(name, v.c_str(), 1);
+#endif
+        };
+        // Strata's main-engine options whose work the split engine does differently or not at all: accepted so one
+        // install configuration can drive either engine. Each is said once, not per request.
+        static std::set<std::string> ignored;
+        auto ignored_opt = [](const std::string& k, const std::string& why) {
+            if (ignored.insert(k).second)
+                std::fprintf(stderr, "sfnx: %s is a main-engine option; the split engine %s: accepted and ignored\n", k.c_str(), why.c_str());
+        };
+        auto env_set_int = [&](const char* name, long long v) { env_set(name, std::to_string(v)); };
+        // the split engine reads a prompt in ring chunks of FNX_PF_ROWS: a multiple of 16 rows, 16 to 8192
+        auto set_pf_rows = [&](long long n, const std::string& opt) {
+            long long r = ((n + 8) / 16) * 16;
+            r = std::max<long long>(16, std::min<long long>(8192, r));
+            if (r != n)
+                std::fprintf(stderr, "sfnx: %s %lld: the split engine's prompt chunk is a multiple of 16 from 16 to 8192; using %lld\n",
+                             opt.c_str(), n, r);
+            std::fprintf(stderr, "sfnx: %s %lld -> FNX_PF_ROWS=%lld\n", opt.c_str(), n, r);
+            env_set_int("FNX_PF_ROWS", r);
+        };
         if (k == "--serve") serve = true;
         else if (k == "--native") a.gguf = val();
         else if (k == "--mtp") a.mtp_dir = val();
@@ -90,6 +115,92 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
+        else if (k == "--pack") { val(); ignored_opt(k, "reads the model's own GGUF shards"); }
+        else if (k == "--ple-gguf") { val(); ignored_opt(k, "finds every GGUF shard beside --native"); }
+        else if (k == "--expert-profile") { val(); ignored_opt(k, "keeps every expert slice resident (the tensor split)"); }
+        else if (k == "--expert-cache") { val(); ignored_opt(k, "keeps every expert slice resident (the tensor split)"); }
+        else if (k == "--prefill") {
+            const std::string v = val();
+            if (v.rfind("auto", 0) == 0) {
+                ignored_opt(k, "auto-sizes its prompt chunks from the free VRAM (a numeric --prefill or --prefill-pipe sets FNX_PF_ROWS)");
+            } else {
+                char* end = nullptr;
+                const long long n = std::strtoll(v.c_str(), &end, 10);
+                if (!end || *end || n < 1) throw std::runtime_error("--prefill " + v + ": want auto or a chunk size");
+                set_pf_rows(n, "--prefill");
+            }
+        }
+        else if (k == "--prefill-pipe") {
+            const std::string v = val();
+            char* end = nullptr;
+            const double r = std::strtod(v.c_str(), &end);
+            if (!end || *end || !std::isfinite(r) || r < 0.0) throw std::runtime_error("--prefill-pipe " + v + ": want a number >= 0");
+            if (r <= 1.0) {
+                ignored_opt(k, "already evens its prompt chunks over the ring (a value > 1 sets FNX_PF_ROWS)");
+            } else {
+                set_pf_rows((long long) std::llround(r), "--prefill-pipe");
+            }
+        }
+        else if (k == "--kv") {
+            const std::string v = val();
+            if (v == "int8" || v == "fp16" || v == "f16") {
+                std::fprintf(stderr, "sfnx: --kv %s -> FNX_KV8=%s\n", v.c_str(), v == "int8" ? "1" : "0");
+                env_set("FNX_KV8", v == "int8" ? "1" : "0");
+            }
+            else throw std::runtime_error("--kv " + v + ": the split engine stores K/V as int8 or fp16 only");
+        }
+        else if (k == "--kv-resident") { val(); ignored_opt(k, "keeps the whole K/V pool in VRAM, sized from the cards' free memory (FNX_VRAM_RESERVE_GIB is the reserve)"); }
+        else if (k == "--spec-min-p") { val(); ignored_opt(k, "extends the MTP window by FNX_SPEC_DRAFTS, not by a draft probability"); }
+        else if (k == "--pool-workers") {
+            const std::string v = val();
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (!end || *end || n < 0) throw std::runtime_error("--pool-workers " + v + ": want a worker count >= 0");
+            if (n > 0) {
+                std::fprintf(stderr, "sfnx: --pool-workers %lld -> FNX_CPU_THREADS=%lld\n", n, std::min<long long>(24, n));
+                env_set_int("FNX_CPU_THREADS", std::min<long long>(24, n));   // the CPU MoE lane's clamp
+            }
+        }
+        else if (k == "--adapt-every" || k == "--adapt-swaps" || k == "--adapt-decay") { val(); ignored_opt(k, "places experts statically, one tensor-parallel slice per card"); }
+        else if (k == "--conversation-cache-slots") {
+            const std::string v = val();
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (!end || *end || n < 0) throw std::runtime_error("--conversation-cache-slots " + v + ": want a count >= 0");
+            std::fprintf(stderr, "sfnx: --conversation-cache-slots %lld -> FNX_CACHE_SLOTS=%lld\n", n, n);
+            env_set_int("FNX_CACHE_SLOTS", n);
+        }
+        else if (k == "--conversation-cache-min-tokens") {
+            const std::string v = val();
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (!end || *end || n < 0) throw std::runtime_error("--conversation-cache-min-tokens " + v + ": want a token count >= 0");
+            std::fprintf(stderr, "sfnx: --conversation-cache-min-tokens %lld -> FNX_PARK_MIN=%lld\n", n, n);
+            env_set_int("FNX_PARK_MIN", n);
+        }
+        else if (k == "--conversation-cache-park-gain") {
+            const std::string v = val();
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (!end || *end || n < 0) throw std::runtime_error("--conversation-cache-park-gain " + v + ": want a token count >= 0");
+            std::fprintf(stderr, "sfnx: --conversation-cache-park-gain %lld -> FNX_PARK_GAIN=%lld\n", n, n);
+            env_set_int("FNX_PARK_GAIN", n);
+        }
+        else if (k == "--pipeline-windows") {
+            const std::string v = val();
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (!end || *end || n < 0) throw std::runtime_error("--pipeline-windows " + v + ": want 0, 1 or 2");
+            if (n == 0) {
+                env_set("FNX_PF_OVERLAP", "0");
+                std::fprintf(stderr, "sfnx: --pipeline-windows 0: the split engine turns off the prompt ring's overlap (FNX_PF_OVERLAP=0); "
+                                     "a decode window still runs on every card by construction\n");
+            } else {
+                std::fprintf(stderr, "sfnx: --pipeline-windows %lld: the split engine overlaps every stage of every prompt chunk and decode "
+                                     "window by construction\n", n);
+            }
+        }
+        else if (k == "--ple-io") { val(); ignored_opt(k, "reads the PLE table into locked host RAM"); }
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();

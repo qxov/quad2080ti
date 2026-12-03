@@ -15,7 +15,8 @@ namespace fnx {
 namespace {
 constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
 constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
-constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
+constexpr size_t PARK_MIN = 1024;   // FNX_PARK_MIN: a conversation shorter than this is read again rather than parked
+constexpr size_t PARK_GAIN = 0;     // FNX_PARK_GAIN: park only after the conversation grew this far past the copy it would supersede
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
 // ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
 // first user message stays with its conversation (copying it on its own cost 2 s of a 114k read)
@@ -26,6 +27,13 @@ constexpr size_t ROOT_STEP = 4096;
 // a live conversation cut back by at least this many tokens is parked first, however much the new prompt shares
 constexpr size_t DROP_PARK_MIN = 2048;
 constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
+size_t env_size(const char* name, size_t def) {
+    const long long x = env_int(name, (long long) def);
+    return x < 0 ? def : (size_t) x;
+}
+size_t park_min() { static const size_t v = env_size("FNX_PARK_MIN", PARK_MIN); return v; }
+size_t park_gain() { static const size_t v = env_size("FNX_PARK_GAIN", PARK_GAIN); return v; }
+size_t cache_slots() { static const size_t v = env_size("FNX_CACHE_SLOTS", 0); return v; }   // 0: no per-slot cap
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -309,9 +317,15 @@ size_t Session::bytes_held() const {
 // the live sequence to host memory, if it is long enough to be worth the copy
 void Session::park_live_() {
     const std::vector<int>& hist = e_.history();
-    if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
-    for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
+    if (cache_->budget == 0 || hist.size() < park_min()) return;
+    const size_t gain = park_gain();
+    for (const Conv& p : cache_->parked) {   // already parked as it is (a conversation brought back and left unchanged)
         if (p.kv->tokens == hist) return;
+        // FNX_PARK_GAIN: a copy the new one would supersede by a few tokens is not worth a whole snapshot
+        if (gain > 0 && p.kv->tokens.size() < hist.size() && hist.size() - p.kv->tokens.size() < gain &&
+            std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), hist.begin()))
+            return;
+    }
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);
@@ -350,7 +364,9 @@ void Session::reload(const Engine::SeqState& s) {
 
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
-    while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
+    const size_t slots = cache_slots();
+    while (!cache_->parked.empty() &&
+           (bytes_held() + need > cache_->budget || (slots > 0 && cache_->parked.size() > slots))) {
         size_t old = 0;
         for (size_t i = 1; i < cache_->parked.size(); ++i)
             if (cache_->parked[i].used < cache_->parked[old].used) old = i;

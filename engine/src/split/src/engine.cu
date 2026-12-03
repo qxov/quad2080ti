@@ -155,26 +155,43 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     };
 #else
     if (NCARD > 1 && env_int("FNX_PEER", 1) != 0) {
+        // A full P2P mesh is a lot to ask of a PCIE box: two GeForce cards behind different bridges can usually
+        // not access each other at all, and a four-card rig with two NVLink bridges then never reaches P2P. The
+        // rings only ever store into the next card's mailboxes, so the ring's links are what must be peers:
+        // enable every pair that says yes and keep a per-link table, and the card buffers below go to device
+        // memory only where the cards storing into them are peers (kernels.cu's k_ring and k_att_merge touch
+        // only ring neighbours; the a2a kernels and the pushed pk path touch every pair and stay off unless
+        // the mesh is whole).
+        bool edge[NCARD][NCARD] = {};
         bool all_ok = true;
-        for (int i = 0; i < NCARD; ++i) {
+        for (int i = 0; i < NCARD && all_ok; ++i) {
             ck(cudaSetDevice(m.cards[i].dev), "cudaSetDevice");
             for (int j = 0; j < NCARD; ++j) {
                 if (i == j) continue;
                 int can = 0;
                 ck(cudaDeviceCanAccessPeer(&can, m.cards[i].dev, m.cards[j].dev), "cudaDeviceCanAccessPeer");
-                if (!can) { all_ok = false; break; }
+                if (!can) continue;
                 cudaError_t pe = cudaDeviceEnablePeerAccess(m.cards[j].dev, 0);
-                if (pe == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); }
-                else if (pe != cudaSuccess) { all_ok = false; break; }
+                if (pe == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                else if (pe != cudaSuccess) continue;
+                edge[i][j] = true;
+                if (!edge[j][i]) all_ok = false;   // a pair that works one way only: treat the link as broken
             }
-            if (!all_ok) break;
         }
-        if (all_ok) {
-            peer_on = true;
-            peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+        fullmesh_ = all_ok;
+        bool ring_ok = true;
+        for (int c = 0; c < NCARD; ++c)
+            if (!edge[c][(c + 1) % NCARD] || !edge[(c + 1) % NCARD][c]) ring_ok = false;
+        peer_edge_.assign(NCARD * NCARD, 0);
+        for (int i = 0; i < NCARD; ++i) for (int j = 0; j < NCARD; ++j) peer_edge_[(size_t) i * NCARD + j] = edge[i][j] ? 1 : 0;
+        peer_on = ring_ok;
+        peer_parts = fullmesh_ ? (int) env_int("FNX_PEER_PARTS", 3) : 0;   // pushed mailboxes need every pair
+        if (peer_on) {
             std::vector<int> devs;
             for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, true, [&](std::string& why) {
+            // NCCL stays off unless asked: a system libnccl built without sm_75 code (Turing) loads and hangs
+            // here, which is why the community rig compiled its own; FNX_PF_RCCL=1 with FNX_RCCL_LIB points at one.
+            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, false, [&](std::string& why) {
                 std::shared_ptr<RcclState> st;
                 if (!rccl_open(devs, st, why)) return false;
                 rccl_ = st;
@@ -182,8 +199,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             });
             if (!rd.line.empty()) std::fprintf(stderr, "fnx: %s\n", rd.line.c_str());
             rccl_on_ = rd.use;
-            pf_peer_ = !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
-            std::fprintf(stderr, "fnx: CUDA NVLink P2P enabled (peer_parts=%d, nccl_on=%d, pf_peer=%d)\n", peer_parts, (int) rccl_on_, (int) pf_peer_);
+            // the prompt ring's copy-engine buffers go device-only only on a whole mesh: its per-card wiring
+            // hands every card's flags and sums to every other card, and the a2a boxes read every pair
+            pf_peer_ = fullmesh_ && !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
+            std::fprintf(stderr, "fnx: CUDA NVLink P2P enabled (mesh=%s, peer_parts=%d, nccl_on=%d, pf_peer=%d)%s%c",
+                         fullmesh_ ? "full" : "ring", peer_parts, (int) rccl_on_, (int) pf_peer_,
+                         fullmesh_ ? "" : ": the window sums and the attention merge run as rings through the NVLink pairs", 10);
         } else {
             std::fprintf(stderr, "fnx: CUDA P2P unavailable, falling back to host exchange%c", 10);
         }
@@ -321,8 +342,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
-        b->ring.in = peer_on ? (unsigned long long*) pxalloc(ring_in_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_in_words(MAXT));
-        b->ring.ag = peer_on ? (unsigned long long*) pxalloc(ring_ag_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_ag_words(MAXT));
+        // device mailboxes only where the card storing into them is a peer (k_ring: the next card stores into
+        // in and ag, the previous one stores the finished sums into ag); a non-peer link keeps the host exchange
+        const bool pedge_in = peer_on && peer_edge_[(size_t) ((c + 1) % NCARD) * NCARD + c] != 0;
+        const bool pedge_ag = peer_on && peer_edge_[(size_t) ((c + NCARD - 1) % NCARD) * NCARD + c] != 0;
+        b->ring.in = pedge_in ? (unsigned long long*) pxalloc(ring_in_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_in_words(MAXT));
+        b->ring.ag = (pedge_in && pedge_ag) ? (unsigned long long*) pxalloc(ring_ag_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_ag_words(MAXT));
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
@@ -551,7 +576,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         }
         // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
         // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
-        const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+        const bool onehop = fullmesh_ && (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;   // the one-hop kernels dereference every card's mailbox
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;

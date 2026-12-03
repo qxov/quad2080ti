@@ -998,7 +998,7 @@ void Engine::prefill_alloc() {
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
 #if 1
             if (pf_peer_) {   // the small-chunk sum: FNX_PF_A2A_ROWS rows at most (0: always the ring)
-                const long long ar = env_int("FNX_PF_A2A_ROWS", 256);
+                const long long ar = env_int("FNX_PF_A2A_ROWS", fullmesh_ ? 256 : 0);   // the a2a boxes read every pair
                 p->a2a_rows = (int) std::min<long long>(std::max<long long>(ar, 0), pf_c_);
                 if (p->a2a_rows > 0) {
                     p->a2a_box = ppalloc<float4>((size_t) 2 * NCARD * p->a2a_rows * N / 4);

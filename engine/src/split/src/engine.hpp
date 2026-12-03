@@ -379,6 +379,10 @@ private:
     // FNX_PF_RCCL (AMD, hip/rccl.h): the prompt's chunk sums through RCCL, loaded at run time; rccl_ holds the library and the communicators (null: the host exchange)
     std::shared_ptr<void> rccl_;
     bool rccl_on_ = false;
+    // every directed card pair can reach the other's memory (the a2a kernels and the pushed mailboxes need the whole mesh;
+    // a box whose ring links are peers but not every pair runs the rings with the mailboxes in the cards' device memory)
+    bool fullmesh_ = false;
+    std::vector<int> peer_edge_;   // NCARD x NCARD, 1 where card i reached card j's memory at start
     // FNX_PF_PEER (AMD, needs the peer push): the prompt chunk sums' receive slots, gather rows and flags live in the receiving card's fine-grained device memory, the
     // sending card's kernels store into it directly (no hop through host memory); the sums are the same arithmetic as the host exchange's
     bool pf_peer_ = false;

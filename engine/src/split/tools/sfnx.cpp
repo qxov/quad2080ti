@@ -201,6 +201,7 @@ Args parse_args(int argc, char** argv) {
             }
         }
         else if (k == "--ple-io") { val(); ignored_opt(k, "reads the PLE table into locked host RAM"); }
+        else if (k == "--coupled-draft" || k == "--no-coupled-draft") { ignored_opt(k, "runs every draft step on every card in tensor parallel, so draft and verify are always coupled"); }
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();

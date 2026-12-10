@@ -9,6 +9,7 @@
 // identical, only their provenance changed.
 //
 //   env FNX_MAX_CTX=262144 ... ./split_static_params_check --serve --native MODEL.gguf --mtp RT ... 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -101,6 +102,16 @@ int main(int argc, char** argv) {
     auto arg_env = [&](const char* name, const std::string& v) { ::setenv(name, v.c_str(), 1); };
     if (a.kv == "int8") arg_env("FNX_KV8", "1");
     else if (a.kv == "fp16" || a.kv == "f16") arg_env("FNX_KV8", "0");
+    // sfnx.cpp maps the --conversation-cache-* arguments into the env the engine reads (its env_set_int lines)
+    for (int k = 1; k < argc; ++k) {
+            const std::string opt = argv[k];
+            if ((opt == "--conversation-cache-slots" || opt == "--conversation-cache-min-tokens" ||
+                 opt == "--conversation-cache-park-gain") && k + 1 < argc) {
+                const char* name = opt == "--conversation-cache-slots" ? "FNX_CACHE_SLOTS"
+                                 : opt == "--conversation-cache-min-tokens" ? "FNX_PARK_MIN" : "FNX_PARK_GAIN";
+                ::setenv(name, argv[++k], 1);
+            }
+    }
 
     std::printf("# static_params_check: RUNTIME = the old env/args parsing's value; STATIC = src/static_params.hpp\n");
     std::printf("# launch parameters: sfnx arguments\n");

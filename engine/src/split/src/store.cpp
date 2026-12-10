@@ -23,6 +23,7 @@ const void* Store::move(const void* p) const { if (p) no_store(); return p; }
 #include <string>
 
 #include "model.hpp"
+#include "static_params.hpp"
 
 namespace fnx {
 
@@ -49,6 +50,13 @@ CUmemAllocationProp prop_of(int loc) {
         cu(cuDeviceGet(&d, card_of(loc)), "device");
         int numa = 0;
         cu(cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d), "host NUMA id");
+        // iron: the fixed stand (src/static_params.hpp). The NUMA node each visible card sits on is a literal; the
+        // probe validates it instead of choosing it (this box: the two 81/82 cards on node 1, the 02/03 cards on node 0)
+        const int card = card_of(loc);
+        if (card < stat::IRON_CARDS && numa != stat::IRON_NUMA_VISIBLE[card])
+            throw std::runtime_error("store: CONFIG DRIFT: card " + std::to_string(card) + " reports host NUMA node " + std::to_string(numa) +
+                                     ", but this build pins the stand at node " + std::to_string(stat::IRON_NUMA_VISIBLE[card]) +
+                                     " (src/static_params.hpp, IRON_NUMA_VISIBLE)");
         p.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
         p.location.id = numa < 0 ? 0 : numa;
     } else {

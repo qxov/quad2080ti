@@ -44,6 +44,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/static_params.hpp"
 #include "../src/lookup.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
@@ -65,10 +66,13 @@ void say(const std::string& line) {
 
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
-    std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
-    int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
-    long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
-    bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    std::string draft = fnx::stat::ARG_DRAFT, draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
+    // the static build: the launch config's numeric/enum arguments are literals (src/static_params.hpp); a passed
+    // value that disagrees is CONFIG DRIFT and ends the start (arg_pin_* below). File paths stay runtime strings.
+    int max_ctx = fnx::stat::ARG_MAX_CONTEXT, K = fnx::stat::ARG_SPEC_K, lookup = fnx::stat::ARG_LOOKUP, batch = fnx::stat::ARG_BATCH;
+    long cache_mib = (long) fnx::stat::ARG_CACHE_MIB;   // checkpoints and parked conversations in host memory (0: none)
+    bool vision = fnx::stat::ARG_VISION;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    bool coupled_draft = fnx::stat::ARG_COUPLED_DRAFT, coupled_seen = false;   // --coupled-draft: accepted, pinned
 };
 
 Args parse_args(int argc, char** argv) {
@@ -109,13 +113,13 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--native") a.gguf = val();
         else if (k == "--mtp") a.mtp_dir = val();
         else if (k == "--draft-vocab") a.draft_vocab = val();
-        else if (k == "--draft") a.draft = val();
+        else if (k == "--draft") { a.draft = val(); fnx::stat::arg_pin_str("--draft", a.draft, fnx::stat::ARG_DRAFT); }
         else if (k == "--draft-model") a.draft_model = val();
-        else if (k == "--max-context") a.max_ctx = std::stoi(val());
-        else if (k == "--spec") a.K = std::stoi(val());
-        else if (k == "--lookup") a.lookup = std::stoi(val());
-        else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
-        else if (k == "--batch") a.batch = std::stoi(val());
+        else if (k == "--max-context") { a.max_ctx = std::stoi(val()); fnx::stat::arg_pin_int("--max-context", a.max_ctx, fnx::stat::ARG_MAX_CONTEXT); a.max_ctx = fnx::stat::ARG_MAX_CONTEXT; }
+        else if (k == "--spec") { a.K = std::stoi(val()); fnx::stat::arg_pin_int("--spec", a.K, fnx::stat::ARG_SPEC_K); a.K = fnx::stat::ARG_SPEC_K; }
+        else if (k == "--lookup") { a.lookup = std::stoi(val()); fnx::stat::arg_pin_int("--lookup", a.lookup, fnx::stat::ARG_LOOKUP); a.lookup = fnx::stat::ARG_LOOKUP; }
+        else if (k == "--conversation-cache-mib") { a.cache_mib = std::stol(val()); fnx::stat::arg_pin_int("--conversation-cache-mib", a.cache_mib, fnx::stat::ARG_CACHE_MIB); a.cache_mib = (long) fnx::stat::ARG_CACHE_MIB; }
+        else if (k == "--batch") { a.batch = std::stoi(val()); fnx::stat::arg_pin_int("--batch", a.batch, fnx::stat::ARG_BATCH); a.batch = fnx::stat::ARG_BATCH; }
         else if (k == "--pack") { val(); ignored_opt(k, "reads the model's own GGUF shards"); }
         else if (k == "--ple-gguf") { val(); ignored_opt(k, "finds every GGUF shard beside --native"); }
         else if (k == "--expert-profile") { val(); ignored_opt(k, "keeps every expert slice resident (the tensor split)"); }
@@ -144,6 +148,7 @@ Args parse_args(int argc, char** argv) {
         }
         else if (k == "--kv") {
             const std::string v = val();
+            fnx::stat::arg_pin_str("--kv", v, fnx::stat::ARG_KV);   // static: int8 (src/static_params.hpp)
             if (v == "int8" || v == "fp16" || v == "f16") {
                 std::fprintf(stderr, "sfnx: --kv %s -> FNX_KV8=%s\n", v.c_str(), v == "int8" ? "1" : "0");
                 env_set("FNX_KV8", v == "int8" ? "1" : "0");
@@ -202,8 +207,13 @@ Args parse_args(int argc, char** argv) {
             }
         }
         else if (k == "--ple-io") { val(); ignored_opt(k, "reads the PLE table into locked host RAM"); }
-        else if (k == "--coupled-draft" || k == "--no-coupled-draft") { ignored_opt(k, "runs every draft step on every card in tensor parallel, so draft and verify are always coupled"); }
-        else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
+        else if (k == "--coupled-draft" || k == "--no-coupled-draft") {
+            a.coupled_draft = (k == "--coupled-draft");
+            a.coupled_seen = true;
+            fnx::stat::arg_pin_flag(k.c_str(), a.coupled_draft, fnx::stat::ARG_COUPLED_DRAFT);
+            ignored_opt(k, "runs every draft step on every card in tensor parallel, so draft and verify are always coupled");
+        }
+        else if (k == "--layer-split") fnx::stat::arg_pin_str("--layer-split", val(), fnx::stat::ARG_LAYER_SPLIT);   // Strata's layer split; sFNX splits every layer across the cards
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();
             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
@@ -214,11 +224,11 @@ Args parse_args(int argc, char** argv) {
             ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
 #endif
         }
-        else if (k == "--vision") a.vision = true;
+        else if (k == "--vision") { fnx::stat::arg_pin_flag("--vision", true, fnx::stat::ARG_VISION); a.vision = fnx::stat::ARG_VISION; }
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
+    if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) { a.draft = e; fnx::stat::arg_pin_str("FNX_DRAFT", a.draft, fnx::stat::ARG_DRAFT); }
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
@@ -227,6 +237,10 @@ Args parse_args(int argc, char** argv) {
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+    // static build: every FNX_*/STRATA_* parameter the server passed (and the stand's CUDA_* variables) must match
+    // src/static_params.hpp, or this ends the start with a loud CONFIG DRIFT error; the canonical strings are then
+    // re-pinned so the shared libraries' reads see exactly these values too
+    fnx::stat::enforce_static_config();
     return a;
 }
 

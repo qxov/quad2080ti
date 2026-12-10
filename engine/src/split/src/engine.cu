@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "static_params.hpp"
 #include "peer_probe.hpp"
 #include "pf_pick.hpp"
 
@@ -33,7 +34,7 @@
 namespace fnx {
 
 
-Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, (int) env_int("FNX_MAX_CTX", 32768))) {
+Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, stat::MAX_CTX)) {
     max_ctx = max_ctx_;
     lanes = 1;
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
@@ -75,46 +76,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
     int n_pages = ctx_pages + extra_pages;
-    // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
-    // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
-    constexpr size_t PF_MARGIN_MIB = 2000;
-    // the prompt path's chunk and pass. NVIDIA default 8192 rows and 4 chunks a pass (owner 11-03); a card whose free VRAM after the weights cannot hold that beside the K/V pool and
-    // the rest (UD-Q4_K_XL on 2 x 48 GB keeps ~12 GB) gets the largest of 8192 x 4, 8192 x 2, 4096 x 4, 4096 x 2 that fits. FNX_PF_ROWS / FNX_PF_PASS set by hand are used as given.
+    // the prompt path's chunk and pass: static (src/static_params.hpp). The old code probed the cards' free VRAM and
+    // picked the largest of 8192/4096 x 4/2 that fit, or took FNX_PF_ROWS / FNX_PF_PASS; the constants hold this
+    // stand's numbers (4096 rows, 4 chunks a pass, what the prod config passes) and enforce_static_config() has
+    // already refused an env that disagrees, so the free-VRAM probe no longer feeds the pick.
     {
-        long long rows = 4096;
-        pf_pass_pick_ = 0;
-#if !FNX_HIP
-        rows = 8192;
-        if (!std::getenv("FNX_PF_ROWS") && !std::getenv("FNX_PF_PASS")) {
-            size_t free_min = SIZE_MAX, kv_max = 0, arena_max = 0;
-            for (int c = 0; c < NCARD; ++c) {
-                ck(cudaSetDevice(m.cards[c].dev), "cudaSetDevice");
-                size_t fr = 0, tot = 0;
-                ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-                // #5496: FNX_ARENA's pool is allocated after this pick (arena_fill); without the arena nothing is taken off (pf_pick.hpp)
-                const size_t arena_c = pf_arena_unallocated(m.cards[c].ec, m.arena);
-                free_min = std::min(free_min, pf_free_after_arena(fr, arena_c));
-                arena_max = std::max(arena_max, arena_c);
-                kv_max = std::max(kv_max, (size_t) n_pages * kvp_page(c) * sizeof(uint16_t));
-            }
-            const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
-            const PfPick pick = pf_pick(free_min, margin);
-            rows = pick.rows;
-            pf_pass_pick_ = pick.pass;
-            if ((pick.rows != 8192 || pick.pass != 4) && arena_max == 0)
-                std::fprintf(stderr, "fnx: prompt path: %d rows, %d chunks a pass (the cards hold %zu MiB free after the weights, the K/V pool %zu MiB)\n", pick.rows, pick.pass,
-                             free_min >> 20, kv_max >> 20);
-            else if (pick.rows != 8192 || pick.pass != 4)
-                std::fprintf(stderr, "fnx: prompt path: %d rows, %d chunks a pass (the cards hold %zu MiB free after the weights and the arena's slots, the K/V pool %zu MiB, the arena's slots up to %zu MiB)\n",
-                             pick.rows, pick.pass, free_min >> 20, kv_max >> 20, arena_max >> 20);
-        }
-#endif
-        rows = 1024;
-        pf_pass_pick_ = 2;
-        const long long pf_rows = env_int("FNX_PF_ROWS", rows);
-        if (pf_rows < MAXT || pf_rows > 8192 || pf_rows % MAXT)
-            throw std::runtime_error("FNX_PF_ROWS: a multiple of " + std::to_string(MAXT) + " from " + std::to_string(MAXT) + " to 8192, got " + std::to_string(pf_rows));
-        pf_c_ = (int) pf_rows;
+        static_assert(stat::PF_ROWS >= MAXT && stat::PF_ROWS <= 8192 && stat::PF_ROWS % MAXT == 0,
+                      "FNX_PF_ROWS: a multiple of MAXT from MAXT to 8192");
+        static_assert(stat::PF_PASS >= 1 && stat::PF_PASS <= PF_PASS, "FNX_PF_PASS: 1 to the pass ring's size");
+        pf_pass_pick_ = stat::PF_PASS;
+        pf_c_ = stat::PF_ROWS;
     }
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
@@ -155,7 +126,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         return p;
     };
 #else
-    if (NCARD > 1 && env_int("FNX_PEER", 1) != 0) {
+    if (NCARD > 1 && stat::PEER != 0) {   // FNX_PEER: the probe runs (pinned on; enforce_static_config refuses any other value)
         // A full P2P mesh is a lot to ask of a PCIE box: two GeForce cards behind different bridges can usually
         // not access each other at all, and a four-card rig with two NVLink bridges then never reaches P2P. The
         // rings only ever store into the next card's mailboxes, so the ring's links are what must be peers:
@@ -182,12 +153,29 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
                 if (!edge[j][i]) all_ok = false;   // a pair that works one way only: treat the link as broken
             }
         }
+#if FNX_NCARD == 4
+        // iron: this build pins the stand (src/static_params.hpp). The probe above still runs - enabling the peer
+        // access is its real effect - and its table must reproduce the pinned one (the prod start's P2P line); the
+        // policy values themselves come from the constants, not from the probe.
+        (void) all_ok;
+        for (int i = 0; i < NCARD; ++i)
+            for (int j = 0; j < NCARD; ++j) {
+                if (i == j) continue;
+                if (edge[i][j] != stat::IRON_P2P[i][j])
+                    throw std::runtime_error("fnx: CONFIG DRIFT: the P2P probe found card " + std::to_string(i) + " -> card " + std::to_string(j) +
+                                             (edge[i][j] ? " reachable" : " not reachable") + ", but this build pins the stand's table as " +
+                                             (stat::IRON_P2P[i][j] ? "reachable" : "not reachable") + " (src/static_params.hpp, IRON_P2P)");
+            }
+        fullmesh_ = stat::IRON_P2P_FULLMESH;
+        bfly_ok = stat::IRON_P2P_BFLY;
+#else
         fullmesh_ = all_ok;
         bfly_ok = NCARD == 4;
         for (int c = 0; c < NCARD && bfly_ok; ++c) {   // the butterfly needs only the two partner links to be peers
             const int np = NCARD - 1 - c, pp = c ^ 1;
             if (!edge[c][np] || !edge[np][c] || !edge[c][pp] || !edge[pp][c]) bfly_ok = false;
         }
+#endif
         std::string tbl = "fnx: P2P probe (devs";
         for (int c = 0; c < NCARD; ++c) tbl += " " + std::to_string(m.cards[c].dev);
         tbl += "):";
@@ -205,8 +193,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             if (!edge[c][(c + 1) % NCARD] || !edge[(c + 1) % NCARD][c]) ring_ok = false;
         peer_edge_.assign(NCARD * NCARD, 0);
         for (int i = 0; i < NCARD; ++i) for (int j = 0; j < NCARD; ++j) peer_edge_[(size_t) i * NCARD + j] = edge[i][j] ? 1 : 0;
+#if FNX_NCARD == 4
+        // the pinned stand: the ring's links are peers and the mesh is not whole (the table check above proved the
+        // probe agrees), so the policy values come from the literals; FNX_PEER_PARTS is not read
+        peer_on = stat::IRON_P2P_RING;
+        peer_parts = stat::PEER_PARTS;
+        (void) ring_ok;
+#else
         peer_on = ring_ok;
         peer_parts = fullmesh_ ? (int) env_int("FNX_PEER_PARTS", 3) : 0;   // pushed mailboxes need every pair
+#endif
         if (peer_on) {
             std::vector<int> devs;
             for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
@@ -376,7 +372,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         b->att_ring.in = (pedge_ag || (peer_on && (peer_parts & 2))) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
-        if (env_int("FNX_CPU_MOE", 0) != 0 && !w.cpu_host_gu.empty()) {
+        if (stat::CPU_MOE != 0 && !w.cpu_host_gu.empty()) {
             CpuMoeBox* hbox = nullptr;
             CpuMoeBox* dbox = nullptr;
             ck(cudaHostAlloc((void**) &hbox, sizeof(CpuMoeBox), cudaHostAllocMapped), "cpu_box alloc");
@@ -384,7 +380,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             ck(cudaHostGetDevicePointer((void**) &dbox, (void*) hbox, 0), "cpu_box dev ptr");
             b->cpu_box = hbox;
             b->d_cpu_box = dbox;
-            const int n_threads = std::max(1, std::min(24, (int) env_int("FNX_CPU_THREADS", 8)));
+            const int n_threads = std::max(1, std::min(24, stat::CPU_THREADS));
             const int ff_slice = w.ff1 - w.ff0;
             std::vector<strata::ds4::gguf::IqCpu> fmts((size_t) NL);
             std::vector<bool> fmt_ok((size_t) NL, false);

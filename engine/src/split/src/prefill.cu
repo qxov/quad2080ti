@@ -12,6 +12,7 @@
 #include "engine.hpp"
 #include "engine_impl.hpp"
 #include "env.hpp"
+#include "static_params.hpp"
 #include "pf_ring_plan.hpp"
 #if FNX_HIP
 #endif
@@ -1026,12 +1027,9 @@ void Engine::prefill_alloc() {
             p->arecv[s] = hpalloc<float>((NCARD - 1) * attn_prompt_block_floats(pf_c_));
             p->aflags[s] = hpalloc<unsigned>(ATT_FLAG_ROWS * ATT_PIECES_MAX);
         }
-        if (const char* ap = std::getenv("FNX_PF_ATT_PIECES")) {
-            char* end = nullptr;
-            const long v = std::strtol(ap, &end, 10);
-            if (end == ap || *end || v < 1 || v > ATT_PIECES_MAX)
-                throw std::runtime_error("FNX_PF_ATT_PIECES: 1 to " + std::to_string(ATT_PIECES_MAX) + ", not '" + ap + "'");
-            p->att_pieces = (int) v;
+        {   // FNX_PF_ATT_PIECES: static (src/static_params.hpp): the launch config runs with 8 pieces
+            static_assert(stat::PF_ATT_PIECES >= 1 && stat::PF_ATT_PIECES <= ATT_PIECES_MAX, "FNX_PF_ATT_PIECES: 1 to ATT_PIECES_MAX");
+            p->att_pieces = stat::PF_ATT_PIECES;
         }
         for (cudaEvent_t& e : p->ev_piece) {
             ckc(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -1062,14 +1060,11 @@ void Engine::prefill_alloc() {
         p->Rk[0] = p->R, p->bofk[0] = p->bo_f, p->injfk[0] = p->inj_f, p->ctlk[0] = p->ctl, p->boak[0] = p->bo_a,
         p->injak[0] = p->inj_a;
         {
-            // the hyper-connection split (below) wants 4 chunks to a pass: a chunk's swap and sum then hide behind the other chunks' work (2: no gain)
-            bool hcs_wanted = false;
-#if !FNX_HIP
-            hcs_wanted = NCARD == 2 && !p->ring_sm && env_int("FNX_PF_OVERLAP", 1) != 0 && env_int("FNX_PF_HCSPLIT", 1) != 0;
-#endif
-            const long long pass = env_int("FNX_PF_PASS", pf_pass_pick_ > 0 ? pf_pass_pick_ : (w.ec.n_slots || hcs_wanted ? 4 : 2));   // with an ExpertCache, staging amortizes over more
-            if (pass < 1 || pass > PF_PASS) throw std::runtime_error("FNX_PF_PASS: 1 to " + std::to_string(PF_PASS) + ", got " + std::to_string(pass));
-            p->pass = (int) pass;
+            // FNX_PF_PASS is static; the old default consulted the hyper-connection split's wish for 4 chunks a pass
+            // (NCARD == 2 only), which the pinned 4 supersedes.
+            // FNX_PF_PASS: static (src/static_params.hpp): 4 chunks a pass on this launch config
+            static_assert(stat::PF_PASS >= 1 && stat::PF_PASS <= PF_PASS, "FNX_PF_PASS: 1 to the pass ring's size");
+            p->pass = stat::PF_PASS;
             for (int k = 1; k < p->pass; ++k) {
                 p->Rk[k] = palloc<float>((size_t) pf_c_ * D);
                 p->bofk[k] = palloc<float>((size_t) pf_c_ * N);

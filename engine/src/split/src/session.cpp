@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "env.hpp"
+#include "static_params.hpp"
 #include "lookup.hpp"
 
 #include <algorithm>
@@ -14,8 +15,6 @@
 namespace fnx {
 
 namespace {
-constexpr size_t PARK_MIN = 1024;   // FNX_PARK_MIN: a conversation shorter than this is read again rather than parked
-constexpr size_t PARK_GAIN = 0;     // FNX_PARK_GAIN: park only after the conversation grew this far past the copy it would supersede
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
 // ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
 // first user message stays with its conversation (copying it on its own cost 2 s of a 114k read)
@@ -26,13 +25,12 @@ constexpr size_t ROOT_STEP = 4096;
 // a live conversation cut back by at least this many tokens is parked first, however much the new prompt shares
 constexpr size_t DROP_PARK_MIN = 2048;
 constexpr size_t MAX_CKPTS = 6;     // checkpoints kept per conversation
-size_t env_size(const char* name, size_t def) {
-    const long long x = env_int(name, (long long) def);
-    return x < 0 ? def : (size_t) x;
-}
-size_t park_min() { static const size_t v = env_size("FNX_PARK_MIN", PARK_MIN); return v; }
-size_t park_gain() { static const size_t v = env_size("FNX_PARK_GAIN", PARK_GAIN); return v; }
-size_t cache_slots() { static const size_t v = env_size("FNX_CACHE_SLOTS", 0); return v; }   // 0: no per-slot cap
+// the conversation-cache knobs (FNX_PARK_MIN / FNX_PARK_GAIN / FNX_CACHE_SLOTS, which sfnx derives from its
+// --conversation-cache-* arguments): static (src/static_params.hpp); enforce_static_config() aborted if the server
+// passed --conversation-cache-* values that disagree, and sfnx re-pins the canonical strings itself
+size_t park_min() { return (size_t) stat::PARK_MIN; }
+size_t park_gain() { return (size_t) stat::PARK_GAIN; }
+size_t cache_slots() { return (size_t) stat::CACHE_SLOTS; }   // 0: no per-slot cap
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -413,10 +411,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // The MTP chain's length follows acceptance: per chain position, how often a draft that got there stood (decayed,
     // so it follows the text), and each round the length 1..K with the most tokens expected per ms. A round costs about
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
-    // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
-    const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    const int max_k = env_int("FNX_SPEC_DRAFTS", 0) > 0 ? std::min(K_, (int) env_int("FNX_SPEC_DRAFTS", K_)) : K_;
-    const double DRAFT_ROW_MS = (env_int("FNX_CPU_MOE", 0) != 0) ? 4.5 : 1.3;
+    // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K. Static
+    // (src/static_params.hpp): FNX_DRAFT_ADAPT=0, FNX_SPEC_DRAFTS=2, FNX_CPU_MOE=0 on this launch config.
+    const bool adapt = stat::DRAFT_ADAPT != 0;
+    const int max_k = stat::SPEC_DRAFTS > 0 ? std::min(K_, stat::SPEC_DRAFTS) : K_;
+    const double DRAFT_ROW_MS = (stat::CPU_MOE != 0) ? 4.5 : 1.3;
     constexpr double ROUND_MS = 11.2, DRAFT_CALL_MS = 0.65, DECAY = 0.90;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.5);
     auto chain_len = [&](double call_ms) {
@@ -466,7 +465,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // drafts that would run past the context are cut; a window must fit at least its first row
         const int room = e_.max_ctx() - e_.pos() - 1;
         if (room < 0) break;
-        const int max_spec = (int) env_int("FNX_SPEC_DRAFTS", 3);
+        const int max_spec = stat::SPEC_DRAFTS;
         if ((int) drafts.size() > max_spec) drafts.resize((size_t) max_spec), qs.resize((size_t) max_spec);
         if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
         std::vector<int> rows{x};

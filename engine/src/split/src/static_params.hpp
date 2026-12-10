@@ -159,35 +159,35 @@ struct EnvPin {
 };
 #define STAT_PIN_S(nm, s)     { nm, 0, s, 0, 0.0, false }
 #define STAT_PIN_R(nm, s)     { nm, 0, s, 0, 0.0, true }
-#define STAT_PIN_I(nm, v)     { nm, 1, #v, (long long)(v), 0.0, false }
+#define STAT_PIN_I(nm, v, s)  { nm, 1, s, (long long)(v), 0.0, false }
 #define STAT_PIN_D(nm, v, s)  { nm, 2, s, 0, (double)(v), false }
 
 inline const EnvPin* env_pins(int& count) {
     static const EnvPin pins[] = {
-        STAT_PIN_I("FNX_MAX_CTX", MAX_CTX),
+        STAT_PIN_I("FNX_MAX_CTX", MAX_CTX, "262144"),
         STAT_PIN_S("FNX_ARENA", "0"),
         STAT_PIN_S("FNX_EXPERT_RAM_GIB", "off"),
         STAT_PIN_D("FNX_VRAM_RESERVE_GIB", VRAM_RESERVE_GIB, "6"),
         STAT_PIN_S("FNX_PF_GDN_CHUNK", "0"),
-        STAT_PIN_I("FNX_SPEC_DRAFTS", SPEC_DRAFTS),
-        STAT_PIN_I("FNX_PF_ROWS", PF_ROWS),
-        STAT_PIN_I("FNX_CPU_THREADS", CPU_THREADS),
-        STAT_PIN_I("FNX_CPU_MOE", CPU_MOE),
-        STAT_PIN_I("FNX_PF_PASS", PF_PASS),
-        STAT_PIN_I("FNX_PF_ATT_PIECES", PF_ATT_PIECES),
-        STAT_PIN_I("FNX_DRAFT_ADAPT", DRAFT_ADAPT),
-        STAT_PIN_I("FNX_BATCH_FIXED", BATCH_FIXED),
-        STAT_PIN_I("FNX_RR_BF16", RR_BF16),
-        STAT_PIN_I("FNX_HC640", HC640),
-        STAT_PIN_I("FNX_HC_SPLIT", HC_SPLIT),
-        STAT_PIN_I("FNX_LOOKUP_W", LOOKUP_W),
+        STAT_PIN_I("FNX_SPEC_DRAFTS", SPEC_DRAFTS, "2"),
+        STAT_PIN_I("FNX_PF_ROWS", PF_ROWS, "4096"),
+        STAT_PIN_I("FNX_CPU_THREADS", CPU_THREADS, "12"),
+        STAT_PIN_I("FNX_CPU_MOE", CPU_MOE, "0"),
+        STAT_PIN_I("FNX_PF_PASS", PF_PASS, "4"),
+        STAT_PIN_I("FNX_PF_ATT_PIECES", PF_ATT_PIECES, "8"),
+        STAT_PIN_I("FNX_DRAFT_ADAPT", DRAFT_ADAPT, "0"),
+        STAT_PIN_I("FNX_BATCH_FIXED", BATCH_FIXED, "2"),
+        STAT_PIN_I("FNX_RR_BF16", RR_BF16, "1"),
+        STAT_PIN_I("FNX_HC640", HC640, "1"),
+        STAT_PIN_I("FNX_HC_SPLIT", HC_SPLIT, "1"),
+        STAT_PIN_I("FNX_LOOKUP_W", LOOKUP_W, "4"),
         STAT_PIN_S("FNX_HC_PROFILE", "1"),
         STAT_PIN_S("FNX_BATCH_STATS", "1"),
         STAT_PIN_S("FNX_KV8", "1"),
-        STAT_PIN_I("FNX_PEER", PEER),
-        STAT_PIN_I("FNX_CACHE_SLOTS", CACHE_SLOTS),
-        STAT_PIN_I("FNX_PARK_MIN", PARK_MIN),
-        STAT_PIN_I("FNX_PARK_GAIN", PARK_GAIN),
+        STAT_PIN_I("FNX_PEER", PEER, "1"),
+        STAT_PIN_I("FNX_CACHE_SLOTS", CACHE_SLOTS, "32"),
+        STAT_PIN_I("FNX_PARK_MIN", PARK_MIN, "2048"),
+        STAT_PIN_I("FNX_PARK_GAIN", PARK_GAIN, "512"),
         STAT_PIN_S("STRATA_PF_FUSED", STRATA_PF_FUSED),
         STAT_PIN_S("STRATA_SM75_PERF", STRATA_SM75_PERF),
         STAT_PIN_S("STRATA_BF16_TC", STRATA_BF16_TC),

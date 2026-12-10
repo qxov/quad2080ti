@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
+#include "static_params.hpp"
 #include "expert_residency.hpp"
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
@@ -42,6 +43,18 @@
 #include <thread>
 
 namespace fnx {
+
+// the static build (src/static_params.hpp): the compile-time geometry and the stand it was built for must agree
+static_assert(N == stat::MODEL_N && HC == stat::MODEL_HC && D == stat::MODEL_D && LR == stat::MODEL_LR &&
+              NL == stat::MODEL_NL && NEXP == stat::MODEL_NEXP && TOPK == stat::MODEL_TOPK &&
+              FF == stat::MODEL_FF && FF_SH == stat::MODEL_FF_SH && NKH == stat::MODEL_NKH &&
+              NVH == stat::MODEL_NVH && HS == stat::MODEL_HS && NQH == stat::MODEL_NQH &&
+              NKVH == stat::MODEL_NKVH && HD == stat::MODEL_HD && NROT == stat::MODEL_NROT,
+              "model.hpp's geometry must equal src/static_params.hpp's MODEL_ constants");
+static_assert(NCARD == stat::IRON_CARDS, "this build is for the fixed four-card stand: FNX_NCARD != IRON_CARDS");
+#if !FNX_HIP
+static_assert(FNX_ARCH == stat::IRON_ARCH, "this build is for the fixed sm_75 stand: FNX_ARCH != IRON_ARCH");
+#endif
 
 static inline void advise_inner_pages(const char* ptr, size_t bytes, int advice) {
     if (!ptr || bytes < 4096) return;
@@ -139,6 +152,18 @@ void check_cards() {
         (void) FNX_ARCH;
 #else
         require_card_arch(dev, prop.name, prop.major, prop.minor, FNX_ARCH);
+        // iron: the fixed stand (src/static_params.hpp). The card's identity is pinned as literals; the properties
+        // still come from the driver as validation, and a card that disagrees with the stand ends the start.
+        if (std::strcmp(prop.name, stat::IRON_CARD_NAME) != 0)
+            throw std::runtime_error("fnx: CONFIG DRIFT: card " + std::to_string(dev) + " is '" + prop.name + "', but this build pins the stand to '" +
+                                     stat::IRON_CARD_NAME + "' (src/static_params.hpp, IRON_CARD_NAME)");
+        if (prop.multiProcessorCount != stat::IRON_SM_COUNT)
+            throw std::runtime_error("fnx: CONFIG DRIFT: card " + std::to_string(dev) + " has " + std::to_string(prop.multiProcessorCount) +
+                                     " SMs, but this build pins the stand at " + std::to_string(stat::IRON_SM_COUNT) + " (IRON_SM_COUNT)");
+        if ((long long) prop.totalGlobalMem < stat::IRON_VRAM_CUDA_MIN || (long long) prop.totalGlobalMem > stat::IRON_VRAM_CUDA_MAX)
+            throw std::runtime_error("fnx: CONFIG DRIFT: card " + std::to_string(dev) + " reports " + std::to_string((long long) prop.totalGlobalMem / (1 << 20)) +
+                                     " MiB in CUDA, outside the stand's window up to " + std::to_string(stat::IRON_VRAM_SMIB) +
+                                     " MiB (nvidia-smi memory.total; IRON_VRAM_*)");
 #endif
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
@@ -1508,14 +1533,22 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
+    // the model is fixed (src/static_params.hpp): every GGUF dimension and knob is checked against the constants, and
+    // a different model aborts the load here, before weights are placed anywhere
+    if (g.s("general.architecture") != stat::MODEL_ARCH)
+        throw std::runtime_error("fnx: this GGUF's general.architecture is '" + g.s("general.architecture") + "', the static build is for '" +
+                                 stat::MODEL_ARCH + "' (Qwen3.8-Flash-Next)");
     if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
+        g.i(p + "expert_shared_feed_forward_length") != FF_SH || g.i(p + "attention.key_length") != HD ||
+        g.i(p + "attention.value_length") != HD || g.i(p + "full_attention_interval") != stat::MODEL_FULL_ATT_INTERVAL ||
+        g.i(p + "ssm.state_size") != HS || g.i(p + "ssm.inner_size") != NVH * HS || g.i(p + "ssm.conv_kernel") != stat::MODEL_CONV_KERNEL ||
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
+        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's (it must match src/static_params.hpp's MODEL_ constants)");
     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -1524,11 +1557,20 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #endif
     eps = (float) g.f(p + "attention.layer_norm_rms_epsilon");
+    if (eps != (float) stat::MODEL_EPS)
+        throw std::runtime_error("fnx: this GGUF's attention.layer_norm_rms_epsilon is " + std::to_string(eps) +
+                                 ", the static model's is " + std::to_string((float) stat::MODEL_EPS) + " (src/static_params.hpp)");
     rope_base = (float) g.f(p + "rope.freq_base");
+    if (rope_base != (float) stat::MODEL_ROPE_BASE)
+        throw std::runtime_error("fnx: this GGUF's rope.freq_base is " + std::to_string(rope_base) +
+                                 ", the static model's is " + std::to_string((float) stat::MODEL_ROPE_BASE) + " (src/static_params.hpp)");
     // the trained length bounds the context (Engine refuses past it, or past it x FNX_ROPE_SCALE), so a model must name it
     {
         const int64_t n = g.i(p + "context_length");
         if (n <= 0 || n > INT32_MAX) throw std::runtime_error("fnx: " + p + "context_length " + std::to_string(n) + " is not a context length");
+        if ((int) n != stat::MODEL_CTX_TRAIN)
+            throw std::runtime_error("fnx: this GGUF's context_length is " + std::to_string(n) + ", the static model's is " +
+                                     std::to_string(stat::MODEL_CTX_TRAIN) + " (src/static_params.hpp)");
         ctx_train = (int) n;
     }
     // the model's own rotary scaling, which Engine runs by default (choose_rope); what sFNX cannot follow throws here
@@ -1555,6 +1597,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
     vocab = (int) tok_embd->ne[1];
+    if (vocab != stat::MODEL_VOCAB)
+        throw std::runtime_error("fnx: this GGUF's vocabulary is " + std::to_string(vocab) + " rows, the static model's is " +
+                                 std::to_string(stat::MODEL_VOCAB) + " (src/static_params.hpp)");
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1595,6 +1640,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
     ple_eos = g.i(p + "ple.eos_token_id");
     ple_image = g.i(p + "ple.image_token_id");
+    if (ple_eos != stat::MODEL_PLE_EOS || ple_image != stat::MODEL_PLE_IMAGE)
+        throw std::runtime_error("fnx: this GGUF's PLE token ids are " + std::to_string(ple_eos) + " / " + std::to_string(ple_image) +
+                                 ", the static model's are " + std::to_string(stat::MODEL_PLE_EOS) + " / " + std::to_string(stat::MODEL_PLE_IMAGE) +
+                                 " (src/static_params.hpp)");
 #endif
     cards.resize(NCARD);
     // key heads per card (their q and k), value heads (numbered s * NKH + k, listed ascending: the order the card's
@@ -1708,8 +1757,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                 if (fg < min_free_gib) min_free_gib = fg;
             }
         }
-        const char* res_env = std::getenv("FNX_VRAM_RESERVE_GIB");
-        const double reserve_gib = res_env ? std::atof(res_env) : 6.8;
+        // FNX_VRAM_RESERVE_GIB: static (src/static_params.hpp): 6 GiB on this launch config (the old code's own default was 6.8)
+        const double reserve_gib = stat::VRAM_RESERVE_GIB;
         const double max_exp_per_card_gib = std::max(2.0, min_free_gib - reserve_gib);
         size_t max_total_vram_b = (size_t) (max_exp_per_card_gib * NCARD * (double) (1ULL << 30));
         if (resident.empty()) {
@@ -1846,20 +1895,13 @@ void Model::choose_residency() {
     score.clear();
     // prod's settings are the defaults: the arena, the coldest 3 GiB of experts in RAM, ranked by
     // data/expert-routes.bin (expert use tallied over an agentic code-review panel).
-    // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache
-    const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
-    const char* arena_s = std::getenv("FNX_ARENA");
-    if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
-        throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
-    arena = !arena_s || !std::strcmp(arena_s, "1");
-    const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
+    // FNX_ARENA=0 and FNX_EXPERT_RAM_GIB=off together: every expert in VRAM, no expert cache.
+    // Static (src/static_params.hpp): that combo is compiled in; enforce_static_config() already refused a server
+    // that passed different FNX_ARENA / FNX_EXPERT_RAM_GIB values. (To move off it: change the constants; a numeric
+    // FNX_EXPERT_RAM_GIB's GiB parse lives in the history.)
+    arena = stat::ARENA != 0;
+    const bool cache = std::strcmp(stat::EXPERT_RAM_GIB, "off") != 0;
     double ram_gib = 3.0;
-    if (ram_s && cache) {
-        char* end = nullptr;
-        ram_gib = std::strtod(ram_s, &end);
-        if (end == ram_s || *end || ram_gib < 0)
-            throw std::runtime_error(std::string("fnx: FNX_EXPERT_RAM_GIB: GiB (0 or more) or off, not '") + ram_s + "'");
-    }
     if (arena && !cache) throw std::runtime_error("fnx: FNX_EXPERT_RAM_GIB=off needs FNX_ARENA=0 (the arena lends the cache's slots)");
     if (cache) {
         const double want = ram_gib * (double) (1ull << 30);

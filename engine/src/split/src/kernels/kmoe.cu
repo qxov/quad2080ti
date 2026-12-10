@@ -3,6 +3,7 @@
 // and down GEMV group, the router (with its cpu-MoE merge) and the expert-cache and probe launchers.
 // One TU of the split kernels.cu.
 #include "kcommon.cuh"
+#include "../static_params.hpp"
 
 namespace fnx {
 #include "qdot_multi.cuh"
@@ -343,7 +344,7 @@ void router_route(const float* W, const uint16_t* Wbf, const float* x, float* lo
     unsigned* counter = (unsigned*) (njobs + 1);
     const ExpertCache none{};
     if (ec && (layer < 0 || layer >= NL || !list)) throw std::runtime_error("router_route: a cache plan needs its layer and list");
-    static const bool rr_bf_env = env_int("FNX_RR_BF16", 0) != 0;   // bf16 rows: half the traffic, bit-identical logits
+    static const bool rr_bf_env = stat::RR_BF16 != 0;   // bf16 rows: half the traffic, bit-identical logits; static (src/static_params.hpp)
     const bool rr_bf = Wbf && rr_bf_env;                            // read once: this is every layer's launch path
     static bool rr_said = false;                                    // one line, so an A/B run can prove which branch ran
     if (!rr_said) {

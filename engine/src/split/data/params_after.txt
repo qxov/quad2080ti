@@ -1,0 +1,87 @@
+# static_params_check: RUNTIME = the old env/args parsing's value; STATIC = src/static_params.hpp
+# launch parameters: sfnx arguments
+ARG --max-context            RUNTIME=262144       STATIC=262144       sfnx.cpp parse_args
+ARG --spec                   RUNTIME=2            STATIC=2            sfnx.cpp parse_args
+ARG --lookup                 RUNTIME=15           STATIC=15           sfnx.cpp parse_args
+ARG --batch                  RUNTIME=1            STATIC=1            sfnx.cpp parse_args
+ARG --conversation-cache-mib RUNTIME=65536        STATIC=65536        sfnx.cpp parse_args
+ARG --kv                     RUNTIME=int8         STATIC=int8         sfnx.cpp -> FNX_KV8
+ARG --layer-split            RUNTIME=auto         STATIC=auto         accepted; the split splits every layer
+ARG --draft                  RUNTIME=mtp          STATIC=mtp          mtp draft layer
+ARG --vision                 RUNTIME=1            STATIC=1            sfnx.cpp parse_args
+ARG --coupled-draft          RUNTIME=1            STATIC=1            accepted and ignored
+engine max_ctx_              RUNTIME=262144       STATIC=262144       Engine(): min(--max-context, FNX_MAX_CTX)
+# launch parameters: the env block
+FNX_MAX_CTX                  RUNTIME=262144       STATIC=262144       engine.cu
+FNX_ARENA                    RUNTIME=0            STATIC=0            model.cpp choose_residency
+FNX_EXPERT_RAM_GIB           RUNTIME=off          STATIC=off          model.cpp choose_residency
+FNX_VRAM_RESERVE_GIB         RUNTIME=6            STATIC=6            model.cpp expert auto-cap
+FNX_PF_GDN_CHUNK             RUNTIME=0            STATIC=0            kgdn.cu chunked GDN scan
+FNX_SPEC_DRAFTS              RUNTIME=2            STATIC=2            session.cpp, engine_common.cu
+FNX_PF_ROWS                  RUNTIME=4096         STATIC=4096         engine.cu prompt chunk (old default after the VRAM probe: 1024)
+FNX_PF_PASS                  RUNTIME=4            STATIC=4            prefill.cu chunks a pass (old default rule without the env: 2)
+FNX_CPU_THREADS              RUNTIME=12           STATIC=12           engine.cu CPU MoE lane clamp
+FNX_CPU_MOE                  RUNTIME=0            STATIC=0            engine.cu, session.cpp
+FNX_PF_ATT_PIECES            RUNTIME=8            STATIC=8            prefill.cu attention exchange (old default 4)
+FNX_DRAFT_ADAPT              RUNTIME=0            STATIC=0            session.cpp chain-length adapt
+FNX_BATCH_FIXED              RUNTIME=2            STATIC=2            batch.cpp (old default -1: the plan)
+FNX_RR_BF16                  RUNTIME=1            STATIC=1            kmoe.cu router bf16 rows
+FNX_HC640                    RUNTIME=1            STATIC=1            khc.cu 640-column hc read
+FNX_HC_SPLIT                 RUNTIME=1            STATIC=1            khc.cu split hc read
+FNX_LOOKUP_W                 RUNTIME=4            STATIC=4            lookup.cpp draft-match rule (old default 1)
+FNX_HC_PROFILE               RUNTIME=1            STATIC=1            khc.cu phase stamps
+FNX_BATCH_STATS              RUNTIME=1            STATIC=1            engine_common.cu window stats
+FNX_KV8                      RUNTIME=1            STATIC=1            kattn.cu kv_q8 (set from --kv int8)
+FNX_PEER                     RUNTIME=1            STATIC=1            engine.cu: the P2P probe runs
+FNX_PEER_PARTS               RUNTIME=0            STATIC=0            engine.cu: fullmesh is false on this stand, so 0
+FNX_CACHE_SLOTS              RUNTIME=32           STATIC=32           session.cpp (set from --conversation-cache-slots)
+FNX_PARK_MIN                 RUNTIME=2048         STATIC=2048         session.cpp (set from --conversation-cache-min-tokens)
+FNX_PARK_GAIN                RUNTIME=512          STATIC=512          session.cpp (set from --conversation-cache-park-gain)
+# launch parameters: the shared libraries' STRATA_* env (re-pinned by enforce_static_config)
+STRATA_PF_FUSED              RUNTIME=1            STATIC=1            shared engine libs read it from the env
+STRATA_SM75_PERF             RUNTIME=1            STATIC=1            shared engine libs read it from the env
+STRATA_BF16_TC               RUNTIME=1            STATIC=1            shared engine libs read it from the env
+STRATA_SELECT_SIMT           RUNTIME=1            STATIC=1            shared engine libs read it from the env
+STRATA_SPEC_DEPTH            RUNTIME=1            STATIC=1            shared engine libs read it from the env
+STRATA_ROUTE_TAIL_SKIP       RUNTIME=0            STATIC=0            shared engine libs read it from the env
+# iron: the fixed stand (values the runtime probes feed on this box; prod start's own lines)
+IRON cards                   RUNTIME=4            STATIC=4            nvidia-smi: 4; cudaGetDeviceCount == FNX_NCARD (validated at load)
+IRON arch                    RUNTIME=75           STATIC=75           FNX_ARCH / STRATA_SPLIT_ARCH (sm_75), validated by require_card_arch
+IRON pf_job                  RUNTIME=64           STATIC=64           STRATA_SPLIT_PF_JOB (compile-time already)
+IRON card name               RUNTIME=NVIDIA GeForce RTX 2080 Ti STATIC=NVIDIA GeForce RTX 2080 Ti prop.name, validated in check_cards
+IRON sm count                RUNTIME=68           STATIC=68           hc_prepare's cudaDevAttrMultiProcessorCount; the grid now uses the literal
+IRON vram smib               RUNTIME=22528        STATIC=22528        nvidia-smi memory.total (MiB, the 22 GB mod)
+IRON vram cuda               RUNTIME=21.48GiB     STATIC=21.48GiB     cudaMemGetInfo total, window-checked against IRON_VRAM_CUDA_MIN/MAX
+IRON CUDA_VISIBLE_DEVICES    RUNTIME=3,0,1,2      STATIC=3,0,1,2      required by enforce_static_config
+IRON CUDA_DEVICE_ORDER       RUNTIME=PCI_BUS_ID   STATIC=PCI_BUS_ID   required by enforce_static_config
+IRON numa visible            RUNTIME=1,0,0,1      STATIC=1,0,0,1      sysfs numa_node per visible card; store.cpp validates and uses the literal
+IRON P2P probe               RUNTIME=0>1=1 0>2=0 0>3=1 1>0=1 1>2=1 1>3=0 2>0=0 2>1=1 2>3=1 3>0=1 3>1=0 3>2=1 STATIC=0>1=1 0>2=0 0>3=1 1>0=1 1>2=1 1>3=0 2>0=0 2>1=1 2>3=1 3>0=1 3>1=0 3>2=1 engine.cu's probe must reproduce this table (prod log); ring/fullmesh/bfly now literals
+IRON peer_on (ring)          RUNTIME=1            STATIC=1            peer_on literal
+IRON fullmesh                RUNTIME=0            STATIC=0            fullmesh_ literal
+IRON bfly                    RUNTIME=1            STATIC=1            bfly_ok literal
+# model: qwen4exp GGUF geometry and knobs (model.cpp checks the GGUF against these at load)
+MODEL general.architecture   RUNTIME=qwen4exp     STATIC=qwen4exp     checked at load
+MODEL N                      RUNTIME=2560         STATIC=2560         embedding_length; model.hpp's N held equal by static_assert
+MODEL D                      RUNTIME=10240        STATIC=10240        N * HC
+MODEL LR                     RUNTIME=320          STATIC=320          hyper_connection.low_rank
+MODEL NL                     RUNTIME=48           STATIC=48           block_count
+MODEL NEXP                   RUNTIME=512          STATIC=512          expert_count
+MODEL TOPK                   RUNTIME=10           STATIC=10           expert_used_count
+MODEL FF                     RUNTIME=640          STATIC=640          expert_feed_forward_length
+MODEL FF_SH                  RUNTIME=640          STATIC=640          expert_shared_feed_forward_length (checked at load)
+MODEL NKH                    RUNTIME=16           STATIC=16           ssm.group_count
+MODEL NVH                    RUNTIME=48           STATIC=48           ssm.time_step_rank
+MODEL HS                     RUNTIME=128          STATIC=128          ssm.state_size
+MODEL NQH                    RUNTIME=24           STATIC=24           attention.head_count
+MODEL NKVH                   RUNTIME=2            STATIC=2            attention.head_count_kv
+MODEL HD                     RUNTIME=256          STATIC=256          attention.key_length / value_length (checked at load)
+MODEL NROT                   RUNTIME=64           STATIC=64           rope.dimension_count
+MODEL VOCAB                  RUNTIME=248320       STATIC=248320       token_embd rows (checked at load)
+MODEL EPS                    RUNTIME=1e-06        STATIC=1e-06        attention.layer_norm_rms_epsilon (checked at load)
+MODEL ROPE_BASE              RUNTIME=1e+07        STATIC=1e+07        rope.freq_base (checked at load)
+MODEL CTX_TRAIN              RUNTIME=262144       STATIC=262144       context_length (checked at load)
+MODEL ATT_INTERVAL           RUNTIME=4            STATIC=4            full_attention_interval (checked at load)
+MODEL CONV_KERNEL            RUNTIME=4            STATIC=4            ssm.conv_kernel (checked at load)
+MODEL PLE_EOS                RUNTIME=248044       STATIC=248044       ple.eos_token_id (checked at load)
+MODEL PLE_IMAGE              RUNTIME=248056       STATIC=248056       ple.image_token_id (checked at load)
+# 0 mismatches

@@ -1,5 +1,6 @@
 #include "batch.hpp"
 #include "env.hpp"
+#include "static_params.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -75,10 +76,11 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     batched_draft_ = env_int("FNX_BATCH_DRAFT", 0) != 0;   // NVIDIA: off in 0.2.9 (the split engines there are frozen)
 #endif
     samp_drafts_ = env_int("FNX_DRAFT_SAMPLE", 1) != 0;
-    // FNX_BATCH_FIXED=k (sweeps): every lane gets min(k, what it has on offer) drafts, no plan and no exploring
-    const long long fixed = env_int("FNX_BATCH_FIXED", -1);
-    if (fixed < -1 || fixed + 1 > MAXT) throw std::runtime_error("FNX_BATCH_FIXED: -1 (the plan) or 0.." + std::to_string(MAXT - 1));
-    fixed_ = (int) fixed;
+    // FNX_BATCH_FIXED=k (sweeps): every lane gets min(k, what it has on offer) drafts, no plan and no exploring.
+    // Static (src/static_params.hpp): the launch config runs with FNX_BATCH_FIXED=2.
+    static_assert(stat::BATCH_FIXED == -1 || (stat::BATCH_FIXED >= 0 && stat::BATCH_FIXED + 1 <= MAXT),
+                  "FNX_BATCH_FIXED: -1 (the plan) or 0..MAXT-1");
+    fixed_ = stat::BATCH_FIXED;
     const long long horizon = env_int("FNX_BATCH_HORIZON", 4);
     if (horizon < 1 || horizon > 1000) throw std::runtime_error("FNX_BATCH_HORIZON: 1 to 1000 windows");
     horizon_ = (double) horizon;

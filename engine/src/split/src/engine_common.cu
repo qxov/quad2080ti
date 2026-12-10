@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "static_params.hpp"
 
 #include <cuda_runtime.h>
 #ifdef _WIN32
@@ -364,7 +365,7 @@ void Engine::warm_graphs() {
         commit(1);
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
     }
-    if (mtp_ && env_int("FNX_SPEC_DRAFTS", 3) > 0)
+    if (mtp_ && stat::SPEC_DRAFTS > 0)
         for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
@@ -1222,7 +1223,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         }
     }
     {   // FNX_BATCH_STATS=1: windows, graph captures, and the time between one window's start and the next's by the first one's row count; one block per 200 windows
-        static const bool stats = env_flag("FNX_BATCH_STATS");
+        static const bool stats = stat::BATCH_STATS != 0;
         if (stats) {
             static unsigned long nw = 0, ncap = 0, rows_sum = 0, cnt_t[MAXT + 1] = {};
             static double cap_ms = 0, ms_t[MAXT + 1] = {};

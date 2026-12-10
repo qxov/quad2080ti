@@ -1,6 +1,7 @@
 // The recurrent layer: the gdn kernels and their .cuh includes, the decode-side gdn_* launchers and the
 // prompt-path group (with the tensor-core scan switch): one TU of the split kernels.cu.
 #include "kcommon.cuh"
+#include "../static_params.hpp"
 
 namespace fnx {
 namespace {
@@ -220,11 +221,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         return;
     }
 #endif
-    static const bool chunked = [] {
-        const char* e = std::getenv("FNX_PF_GDN_CHUNK");
-        if (e && std::strcmp(e, "0") && std::strcmp(e, "1")) throw std::runtime_error(std::string("FNX_PF_GDN_CHUNK: 0 or 1, not '") + e + "'");
-        return !e || !std::strcmp(e, "1");
-    }();
+    static constexpr bool chunked = stat::PF_GDN_CHUNK != 0;   // static (src/static_params.hpp): FNX_PF_GDN_CHUNK=0
     bool use_chunked = chunked;
     if (use_chunked) {
         static thread_local int smem_ok[16] = {};

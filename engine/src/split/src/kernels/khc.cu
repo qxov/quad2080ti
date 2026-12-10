@@ -2,6 +2,7 @@
 // FNX_HC640 picks) and their host side (hc_prepare, hc_read, the profile dump, hc_write): one TU of
 // the split kernels.cu, so editing hc.cuh rebuilds this object alone.
 #include "kcommon.cuh"
+#include "../static_params.hpp"
 
 namespace fnx {
 namespace {
@@ -70,15 +71,9 @@ int hc_flat() {
 
 // FNX_HC_SPLIT=1: windows of up to 8 rows take the read as two stream-ordered launches (the down part, then the one
 // form's reduce and the up part): no grid barrier anywhere, all 80 shares one each. Cold-L2 ncu on the standalone
-// bench put 55% of the one form's warp stalls on that barrier; the second launch buys the spin back
-int hc_split() {
-    static const int on = [] {
-        const long long f = env_int("FNX_HC_SPLIT", 0);
-        if (f < 0 || f > 1) throw std::runtime_error("FNX_HC_SPLIT: 0 (off) or 1, got " + std::to_string(f));
-        return (int) f;
-    }();
-    return on;
-}
+// bench put 55% of the one form's warp stalls on that barrier; the second launch buys the spin back. Static
+// (src/static_params.hpp): the launch config runs with FNX_HC_SPLIT=1.
+int hc_split() { return stat::HC_SPLIT; }
 
 int hc_blocks() { return H_BLOCKS; }
 
@@ -87,16 +82,16 @@ int hc_blocks() { return H_BLOCKS; }
 // 26.6 -> 22.5 us a read at T 1 (one form), which includes the separate quantize_q8_1 launch this shape needs in
 // place of the in-kernel tail: the GEMVs read mixed as q8_1, whose 32-value groups do not align to 40 columns.
 // Windows of more than 8 rows keep the 512 copy. The slice count regroups the mixed sums: they differ by the odd ulp.
+// Static (src/static_params.hpp): the launch config runs with FNX_HC640=1.
 int hc640() {
-    static const int on = [] {
-        const long long f = env_int("FNX_HC640", 0);
-        if (f < 0 || f > 1) throw std::runtime_error("FNX_HC640: 0 (off) or 1, got " + std::to_string(f));
-        std::fprintf(stderr, "fnx: hc_read shape: %d columns, %d shares (%s)\n", f ? 640 : 512, f ? H_BLOCKS_640 : H_BLOCKS,
-                     f ? "quantize_q8_1 after the read" : "in-kernel q8_1 tail");
+    static const bool said = [] {
+        std::fprintf(stderr, "fnx: hc_read shape: %d columns, %d shares (%s)\n", stat::HC640 ? 640 : 512, stat::HC640 ? H_BLOCKS_640 : H_BLOCKS,
+                     stat::HC640 ? "quantize_q8_1 after the read" : "in-kernel q8_1 tail");
         std::fflush(stderr);
-        return (int) f;
+        return true;
     }();
-    return on;
+    (void) said;
+    return stat::HC640;
 }
 
 // the read's grid on each card (0: hc_prepare not run there)
@@ -129,14 +124,20 @@ int hc_prepare(float* scratch, int cap) {
     const cudaError_t e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (e != cudaSuccess) throw std::runtime_error(std::string("hc_prepare: SM count: ") + cudaGetErrorString(e));
     if (sms <= 0) throw std::runtime_error("hc_prepare: card " + std::to_string(dev) + " reports " + std::to_string(sms) + " SMs");
+    // iron: the fixed stand (src/static_params.hpp). The probe stays as a check - the grid comes from the literal,
+    // and a card whose SM count disagrees ends the start.
+    if (sms != stat::IRON_SM_COUNT)
+        throw std::runtime_error("fnx: CONFIG DRIFT: card " + std::to_string(dev) + " reports " + std::to_string(sms) +
+                                 " SMs; this build pins the stand at " + std::to_string(stat::IRON_SM_COUNT) +
+                                 " (src/static_params.hpp, IRON_SM_COUNT)");
     if (cap < 0 || cap > H_BLOCKS) throw std::runtime_error("hc_prepare: cap 1.." + std::to_string(H_BLOCKS) + " (0: none), got " + std::to_string(cap));
-    hc_grid_[dev] = std::min(sms, cap ? cap : H_BLOCKS);
+    hc_grid_[dev] = std::min(stat::IRON_SM_COUNT, cap ? cap : H_BLOCKS);
 #if FNX_HIP
     // FNX_HC_GRID=n (screen): n blocks of the read resident at once instead of one per multiprocessor. An R9700 reports 32 (one per WGP of two CUs), so the 80 blocks of work
     // ran in 2-3 turns each; several blocks fit one WGP, and a barrier that waits too long sets err bit 4 rather than hang
     if (const long long g = env_int("FNX_HC_GRID", 0); g > 0) hc_grid_[dev] = (int) std::min<long long>(g, cap ? cap : H_BLOCKS);
 #endif
-    if (std::getenv("FNX_HC_PROFILE") && !hc_prof_[dev]) {   // FNX_HC_PROFILE: per-block phase stamps
+    if (stat::HC_PROFILE && !hc_prof_[dev]) {   // FNX_HC_PROFILE: per-block phase stamps (static: on for this launch config)
         if (cudaMalloc(&hc_prof_[dev], (size_t) (hc_grid_[dev] * 6 + 10) * sizeof(unsigned long long)) != cudaSuccess)
             throw std::runtime_error(std::string("hc_profile: alloc: ") + cudaGetErrorString(cudaGetLastError()));
         cudaMemset(hc_prof_[dev], 0, (size_t) (hc_grid_[dev] * 6 + 10) * sizeof(unsigned long long));
@@ -230,8 +231,7 @@ void hc_preset_barrier(float* scratch, unsigned barriers_left) {
 // FNX_HC_PROFILE: print the last k_hc launch's per-block clock64 phase stamps, aggregated. Called after a request
 // (the stream is then synced, so the kernel's writes are visible).
 void hc_profile_summary() {
-    const char* on = std::getenv("FNX_HC_PROFILE");
-    if (!on || !on[0] || std::string(on) == "0") return;
+    if (!stat::HC_PROFILE) return;   // static (src/static_params.hpp): FNX_HC_PROFILE=1 on this launch config
     int cur_dev = -1; cudaGetDevice(&cur_dev);
     for (int d = 0; d < hc_prof_ndevs_; ++d) {
         const int dev = hc_prof_devs_[d];

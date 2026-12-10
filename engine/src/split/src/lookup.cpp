@@ -5,12 +5,13 @@
 #include <algorithm>
 
 #include "env.hpp"
+#include "static_params.hpp"
 
 namespace fnx {
 
 int lookup_w() {
-    const long long v = env_int("FNX_LOOKUP_W", 1);
-    return v < 0 ? 0 : (int) v;   // read every round: one getenv and a parse against a 15 ms window
+    return stat::LOOKUP_W;   // static (src/static_params.hpp): the launch config runs with FNX_LOOKUP_W=4;
+                             // what used to be one getenv and a parse every round is now a literal
 }
 
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, int w) {

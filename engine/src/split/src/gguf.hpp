@@ -67,6 +67,10 @@ public:
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
     int shards() const { return (int) maps_.size(); }
     bool iq_experts() const { return iq_experts_; }   // routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set)
+    // a BF16 tensor's bytes as the file had them, kept when the load converted it to F32 (a router's rows: model.cpp puts a bf16
+    // copy on each card for k_router_route's bf16 path). Empty once the cards are loaded.
+    const std::map<std::string, std::vector<uint8_t>>& bf_backups() const { return bf_backups_; }
+    void free_bf_backups() { std::map<std::string, std::vector<uint8_t>>().swap(bf_backups_); }
     int converted() const { return converted_; }   // tensors re-quantized at load (0 for every file the engine reads as it is)
     const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
     size_t shard_size(int s) const { return maps_[(size_t) s].size; }
@@ -94,6 +98,7 @@ private:
 #endif
     std::set<std::string> keys_;
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
+    std::map<std::string, std::vector<uint8_t>> bf_backups_;   // a BF16 -> F32 conversion's original rows (a router's bf16 copy)
     int converted_ = 0;
     bool iq_experts_ = false;
     void load_shard(const std::string& path, bool meta);

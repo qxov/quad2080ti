@@ -44,6 +44,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/lookup.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
 
@@ -971,6 +972,7 @@ struct Server {
         e.on_pool_short = [this, slot](int, int pages) { make_room(e.free_pages() + pages, slot); };
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
+        fnx::hc_profile_summary();
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
@@ -1251,10 +1253,14 @@ int main(int argc, char** argv) {
         Server srv(a, *m, *e, in);
         std::string vfree;   // each card's, "a / b / c"
         for (const long v : e->free_vram_mib()) vfree += (vfree.empty() ? "" : " / ") + std::to_string(v);
+        // FNX_LOOKUP_W, the rule that picks which earlier match a window's drafts come from: named on this line only
+        // when it is not the standing rule, so the line the logs already carry keeps its shape by default
+        const int lw = fnx::lookup_w();
+        const std::string lw_s = lw == 1 ? std::string() : " w" + std::to_string(lw);
         std::fprintf(stderr,
-                     "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d, %d slot(s); %d cards, sums between them %s; K/V pool "
+                     "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d%s, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, a.batch,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), a.max_ctx, a.K, a.lookup, lw_s.c_str(), a.batch,
                      fnx::NCARD, fnx::ring_f32() ? "fp32" : "fp16",
 #if FNX_27B
                      "f16", e->free_pages() * fnx::S27_PP, vfree.c_str());

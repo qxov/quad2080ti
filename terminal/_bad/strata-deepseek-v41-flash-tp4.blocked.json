@@ -1,0 +1,29 @@
+{
+  "cwd": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP-4/terminal",
+  "tokenizer": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP-4/terminal/strata-deepseek-v41-flash-tp4.blocked-tokenizer",
+  "model_name": "deepseek-v4.1-flash",
+  "arch": "deepseek41",
+  "log": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP-4/terminal/strata-deepseek-v41-flash-tp4.blocked.log",
+  "port": 8083,
+  "host": "0.0.0.0",
+  "gpu": [
+    3,
+    0,
+    1,
+    2
+  ],
+  "gpus_asked": true,
+  "exe": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP-4/terminal/strata-deepseek-v41-flash-tp4.blocked-missing-engine",
+  "args": [
+    "--model",
+    "/home/akuksov/projects/cline-ai/models/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00006.gguf",
+    "--max-context",
+    "262144",
+    "--kv",
+    "int8"
+  ],
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+  },
+  "blocked": "This STRATA-TP-4 branch refuses DeepSeek configs before any engine or model file is touched."
+}

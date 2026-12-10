@@ -12,15 +12,54 @@
 // block of a card with fewer SMs (a 72-SM PG500-216) takes the down and up parts of 80 / SMs of them in turn, each the
 // same sums in the same order, so the same bits. Nothing else may run on the card during a read (the engine's
 // second-stream branches fork after it). A barrier that waits too long sets bit 4 of err.
+//
+// A second shape compiles by including this file a second time with FNX_HC_SHAPE set to its slice width: every name
+// below then carries that width as a suffix, so both copies live in one TU without clashing (kernels.cu does exactly
+// this for the 640-column shape FNX_HC640 picks at runtime). The shapes' sums group differently (the slice count
+// changes), so their mixed differs by the odd ulp; the q8_1 form and the GEMVs that read it do not care.
+#ifdef FNX_HC_SHAPE
+#define HC_CAT2(a, b) a##b
+#define HC_CAT(a, b) HC_CAT2(a, b)
+#define HC_SUF(n) HC_CAT(n, HC_CAT(_, FNX_HC_SHAPE))
+#define HC_SL_VALUE FNX_HC_SHAPE
+#define H_SL HC_SUF(H_SL)
+#define H_NS HC_SUF(H_NS)
+#define H_SPS HC_SUF(H_SPS)
+#define H_RPG HC_SUF(H_RPG)
+#define H_ROWS HC_SUF(H_ROWS)
+#define H_RG HC_SUF(H_RG)
+#define H_TPRD HC_SUF(H_TPRD)
+#define H_DT HC_SUF(H_DT)
+#define H_BLOCKS HC_SUF(H_BLOCKS)
+#define H_RPW HC_SUF(H_RPW)
+#define H_UPC HC_SUF(H_UPC)
+#define H_TPRU HC_SUF(H_TPRU)
+#define H_UB HC_SUF(H_UB)
+#define hc_bar_mod HC_SUF(hc_bar_mod)
+#define HcArgs HC_SUF(HcArgs)
+#define rprime HC_SUF(rprime)
+#define dot8i HC_SUF(dot8i)
+#define q8_block HC_SUF(q8_block)
+#define grid_sync HC_SUF(grid_sync)
+#define rs_of HC_SUF(rs_of)
+#define HcUp HC_SUF(HcUp)
+#define k_hc HC_SUF(k_hc)
+#define hc_launch HC_SUF(hc_launch)
+#else
+#define HC_SL_VALUE 512
+#endif
 namespace {
 
 // row groups of 96 rows: lo's quantization blocks (32 rows) never straddle two groups
-constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
+constexpr int H_SL = HC_SL_VALUE, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
 constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
 static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
 constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
-// up: 32 columns per block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
-constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32;
+// FNX_HC_FLAT's windows: the live rows of every slice in one flat row space, H_RPW rows (one down pass' worth of
+// threads) a window. H_NS * H_ROWS / H_RPW = 68 windows: on a 68-SM card no block does twice the others' rows.
+constexpr int H_RPW = H_DT / H_TPRD;
+// up: N / H_BLOCKS columns a block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
+constexpr int H_UPC = N / H_BLOCKS, H_TPRU = 16, H_UB = LR / 32;
 static_assert(H_BLOCKS * H_UPC == N, "one up block per down block");
 static_assert(H_UPC * H_TPRU <= H_DT && H_UB <= H_TPRU, "the up lanes");
 // the grid barrier's counter runs modulo hc_bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals
@@ -47,6 +86,10 @@ struct HcArgs {
     block_q8_1* q8;      // mixed as q8_1 too, or null
     int8_t* tq = nullptr;   // and its split twin, or null
     float* td = nullptr;
+    unsigned long long* prof = nullptr;   // FNX_HC_PROFILE: per-block clock64 stamps [block][6], or null
+    // FNX_HC_SPLIT: 0 the whole read in one launch (the barriers), 1 only the down part, 2 only the reduce and the up
+    // part (the down part ran in an earlier launch on the same stream, so part / ssp are visible and no barrier is needed)
+    int phase = 0;
 };
 
 __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
@@ -110,16 +153,21 @@ template <int T> struct HcUp {
 // ONE: one grid barrier instead of two: after it every block makes the whole of lo itself (the same sums in the same
 // order, so the same bits) from the slices' partials in L2, and block 0 the inject rows; ~T * 77 KB of L2 reads a block,
 // so for small windows only
-// WALK: the grid is short of H_BLOCKS and each block takes the shares vb = blockIdx.x + k * gridDim.x in turn; else
+// WALK: the grid is not exactly the share count, and each block takes the shares vb = blockIdx.x + k * gridDim.x in
+// turn (a grid wider than the shares: the surplus blocks skip the share loops and only reach the barriers); else
 // vb = blockIdx.x alone, without the loops (the walk costs a register over the 79 of 80 SMs' form, and a stack slot at
 // T = 15)
-template <int T, bool ONE, bool WALK>
+// FLAT (T <= 8, the walk's case): the down part's shares as flat windows of H_RPW rows over the slices' live rows, so a
+// short grid leaves no whole share for a second turn (see the down part below). Both forms' rows are one pass' worth of
+// threads, so a window with fewer than H_RPW live rows has idle threads instead of a padded group
+template <int T, bool ONE, bool WALK, bool FLAT>
 __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
-    __shared__ __align__(16) float xs[T][H_SL];
-    __shared__ __align__(16) int8_t xq[T][H_SL];
-    __shared__ float xd[T][H_SL / 32];
-    __shared__ float red[T][H_DT / 32];
+    constexpr int NSL = FLAT ? 2 : 1;   // a flat window holds at most two slices' rows (H_RPW < H_ROWS / 2)
+    __shared__ __align__(16) float xs[NSL][T][H_SL];
+    __shared__ __align__(16) int8_t xq[NSL][T][H_SL];
+    __shared__ float xd[NSL][T][H_SL / 32];
+    __shared__ float red[NSL][T][H_DT / 32];
     HcUp<T>& up = *reinterpret_cast<HcUp<T>*>(&xs[0][0]);
     auto& lq = up.lq;
     auto& ld = up.ld;
@@ -128,9 +176,152 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     auto& gs = up.gs;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
-    // ---------------- down, for each of the block's shares vb
+    // FNX_HC_PROFILE: per-phase clock64 stamps, thread 0 only, synced so the thread is at the phase boundary
+    unsigned long long c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0;
+    if (a.prof) { __syncthreads(); if (t == 0) c0 = clock64(); }
     int vb = blockIdx.x;
-    do {
+    // FNX_HC_SPLIT phase 2: the down part ran in the earlier launch, so straight to the reduce and the up part; the
+    // stream ordering publishes part / ssp, which is what the first barrier used to do
+    if (a.phase == 2) {
+    } else if constexpr (FLAT) {
+        // the card's grid covers ceil(H_NS * nrows / H_RPW) = 68 windows, one each on a 68-SM card, where the shares
+        // below leave 12 of the 80 shares for a second turn on 12 of the blocks (twice the rows, twice the prologues:
+        // 192 rows' critical path instead of 96). A window's rows come from at most two slices (H_RPW < LR / 2), so it
+        // quantizes both in its two slots; each row's dot still runs over the same 512 columns in the same order, and a
+        // slice's square sums are made once, by the one window holding its row 0 (segment 2 of the window before it)
+        const int nrows = a.w_inj ? H_ROWS : LR;
+        const int nwin = (H_NS * nrows + H_RPW - 1) / H_RPW;
+        for (int win = blockIdx.x; win < nwin; win += grid) {
+            if (win != blockIdx.x) __syncthreads();   // the last window's dots are done with the slots
+            const int f0 = win * H_RPW;
+            const int s1 = f0 / nrows, r1 = f0 - s1 * nrows;
+            const int n1 = H_RPW < nrows - r1 ? H_RPW : nrows - r1;
+            const int s2 = s1 + 1, n2 = s2 < H_NS ? H_RPW - n1 : 0;
+            const bool sq = r1 == 0;   // does this window start a slice, and so make its square sums?
+            {
+                float r[T];
+                if (t < H_SL) {
+                    const int col0 = s1 * H_SL, c = col0 / N, i0 = col0 - c * N;
+                    const float wn = a.w_norm[col0 + t];
+#pragma unroll
+                    for (int k = 0; k < T; ++k) r[k] = rprime(a, k, c, i0 + t);
+#pragma unroll
+                    for (int k = 0; k < T; ++k) xs[0][k][t] = r[k] * wn;
+                }
+                if (sq) {
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const float v = wsum(t < H_SL ? r[k] * r[k] : 0.f);
+                        if (lane == 0) red[0][k][warp] = v;
+                    }
+                }
+                __syncthreads();
+                if (sq && t < T) {
+                    float v = 0.f;
+                    for (int w = 0; w < H_DT / 32; ++w) v += red[0][t][w];
+                    a.ssp[(size_t) t * H_NS + s1] = v;
+                }
+                if (n2) {
+                    if (t < H_SL) {
+                        const int col0 = s2 * H_SL, c = col0 / N, i0 = col0 - c * N;
+                        const float wn = a.w_norm[col0 + t];
+#pragma unroll
+                        for (int k = 0; k < T; ++k) r[k] = rprime(a, k, c, i0 + t);
+#pragma unroll
+                        for (int k = 0; k < T; ++k) xs[1][k][t] = r[k] * wn;
+                    }
+                    if (!sq) {   // segment 2 starts the slice s2: its square sums, in the same r[] registers
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const float v = wsum(t < H_SL ? r[k] * r[k] : 0.f);
+                            if (lane == 0) red[1][k][warp] = v;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (!sq && n2 && t < T) {
+                    float v = 0.f;
+                    for (int w = 0; w < H_DT / 32; ++w) v += red[1][t][w];
+                    a.ssp[(size_t) t * H_NS + s2] = v;
+                }
+            }
+            for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
+                const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
+                q8_block(xs[0][k][blk * 32 + lane], &xq[0][k][blk * 32], &xd[0][k][blk]);
+            }
+            if (n2)
+                for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
+                    const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
+                    q8_block(xs[1][k][blk * 32 + lane], &xq[1][k][blk * 32], &xd[1][k][blk]);
+                }
+            __syncthreads();
+            {
+                constexpr int NQ = H_SL / 8 / H_TPRD;
+                // one thread per row-lane of the window: idx = t / H_TPRD is the window's row, so the 8 lanes of a row
+                // always share a slice (n1 and n2 are multiples of 4: so are f0 and nrows), and a row past the live ones
+                // still runs the dot of row 0, as the grouped form's padded threads do
+                const int j = t % H_TPRD, idx = t / H_TPRD;
+                const bool seg2 = idx >= n1;
+                const int sseg = seg2 ? s2 : s1, col0 = sseg * H_SL;
+                const int row = seg2 ? idx - n1 : r1 + idx;
+                const bool live = idx < n1 + n2;
+                const int rr = live ? row : 0;
+                int8_t* const xqs = &xq[seg2][0][0];
+                float* const xds = &xd[seg2][0][0];
+                float* const xss = &xs[seg2][0][0];
+                if (rr < LR) {
+                    const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
+                    const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
+                    uint2 u[NQ];
+                    float sc[NQ];
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        u[q] = __ldg(w2 + q * H_TPRD + j);
+                        sc[q] = f16(__ldg(wd + (q * H_TPRD + j) / 4));
+                    }
+#pragma unroll 1
+                    for (int k = 0; k < T; ++k) {
+                        float acc = 0.f;
+#pragma unroll
+                        for (int q = 0; q < NQ; ++q) {
+                            const int ch = q * H_TPRD + j;
+                            acc = fmaf(sc[q] * xds[k * (H_SL / 32) + ch / 4],
+                                       (float) dot8i(u[q], *reinterpret_cast<const int2*>(xqs + k * H_SL + ch * 8)), acc);
+                        }
+                        for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                        if (live && j == 0) a.part[((size_t) sseg * T + k) * H_ROWS + row] = acc;
+                    }
+                } else {
+                    const uint4* w4 = reinterpret_cast<const uint4*>(a.w_inj + (size_t) (rr - LR) * D + col0);
+                    uint4 u[NQ];
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) u[q] = __ldg(w4 + q * H_TPRD + j);
+#pragma unroll 1
+                    for (int k = 0; k < T; ++k) {
+                        float acc = 0.f;
+#pragma unroll
+                        for (int q = 0; q < NQ; ++q) {
+                            const int ch = q * H_TPRD + j;
+                            const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
+                            const float4 x0 = *reinterpret_cast<const float4*>(xss + k * H_SL + ch * 8);
+                            const float4 x1 = *reinterpret_cast<const float4*>(xss + k * H_SL + ch * 8 + 4);
+                            acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
+                                   bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
+                        }
+                        for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+                        if (live && j == 0) a.part[((size_t) sseg * T + k) * H_ROWS + row] = acc;
+                    }
+                }
+            }
+        }
+    }
+    // ---------------- down, for each of the block's shares vb
+    // a grid wider than the shares (the 640 shape runs on the full 68-SM grid so the card stays locked to the read):
+    // the surplus blocks skip the loops below and only arrive at the barriers, whose g is their gridDim
+    else if (vb < H_BLOCKS) do {
+    auto xsg = xs[0];   // the grouped form has one slot (NSL is 1 here)
+    auto xqg = xq[0];
+    auto xdg = xd[0];
     if (vb != blockIdx.x) __syncthreads();   // the last share's dots are done with xs / xq / xd
     const int s = vb / H_RG, grp = vb % H_RG;
     const int col0 = s * H_SL, c = col0 / N, i0 = col0 - c * N;
@@ -144,25 +335,25 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
             for (int k = 0; k < T; ++k) r[k] = rprime(a, k, c, i0 + t);
 #pragma unroll
-            for (int k = 0; k < T; ++k) xs[k][t] = r[k] * wn;
+            for (int k = 0; k < T; ++k) xsg[k][t] = r[k] * wn;
         }
         if (grp == 0) {
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 const float v = wsum(t < H_SL ? r[k] * r[k] : 0.f);
-                if (lane == 0) red[k][warp] = v;
+                if (lane == 0) red[0][k][warp] = v;
             }
         }
     }
     __syncthreads();
     if (grp == 0 && t < T) {
         float v = 0.f;
-        for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
+        for (int w = 0; w < H_DT / 32; ++w) v += red[0][t][w];
         a.ssp[(size_t) t * H_NS + s] = v;
     }
     for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
         const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
-        q8_block(xs[k][blk * 32 + lane], &xq[k][blk * 32], &xd[k][blk]);
+        q8_block(xsg[k][blk * 32 + lane], &xqg[k][blk * 32], &xdg[k][blk]);
     }
     __syncthreads();
     {
@@ -189,7 +380,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
                     const int ch = q * H_TPRD + j;
-                    acc = fmaf(sc[q] * xd[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xq[k][ch * 8])), acc);
+                    acc = fmaf(sc[q] * xdg[k][ch / 4], (float) dot8i(u[q], *reinterpret_cast<const int2*>(&xqg[k][ch * 8])), acc);
                 }
                 for (int o = 1; o < H_TPRD; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
                 if (live && j == 0) a.part[((size_t) s * T + k) * H_ROWS + row] = acc;
@@ -206,8 +397,8 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 for (int q = 0; q < NQ; ++q) {
                     const int ch = q * H_TPRD + j;
                     const uint16_t* hh = reinterpret_cast<const uint16_t*>(&u[q]);
-                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k][ch * 8]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&xs[k][ch * 8 + 4]);
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xsg[k][ch * 8]);
+                    const float4 x1 = *reinterpret_cast<const float4*>(&xsg[k][ch * 8 + 4]);
                     acc += bf(hh[0]) * x0.x + bf(hh[1]) * x0.y + bf(hh[2]) * x0.z + bf(hh[3]) * x0.w + bf(hh[4]) * x1.x +
                            bf(hh[5]) * x1.y + bf(hh[6]) * x1.z + bf(hh[7]) * x1.w;
                 }
@@ -217,6 +408,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
     }
     } while (WALK && (vb += grid) < H_BLOCKS);
+    // FNX_HC_SPLIT phase 1: the down half ends here; the reduce and the up part follow in a later launch on the same
+    // stream, whose ordering is the publish the grid barrier used to be
+    if (a.phase == 1) return;
+    if (a.prof) { __syncthreads(); if (t == 0) c1 = clock64(); }
     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
     // waits for them); a later share's load after the last share's up part
@@ -236,9 +431,11 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
             }
     };
-    load_up(blockIdx.x);
-    grid_sync(a.bar, a.err, grid);
+    if (blockIdx.x < H_BLOCKS) load_up(blockIdx.x);   // surplus blocks of a wide grid load nothing
+    if (a.phase != 2) grid_sync(a.bar, a.err, grid);   // FNX_HC_SPLIT phase 2: the stream already did the barrier's job
+    if (a.prof) { __syncthreads(); if (t == 0) c2 = clock64(); }
     if constexpr (ONE) {
+        if (a.prof && t == 0) c3 = c4 = c2;   // the one-barrier form has no second barrier
         // ---------------- reduce, in every block: rs, then lo per (token k, lo block b) a warp into lq / ld
         if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
         __syncthreads();
@@ -300,7 +497,9 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             } else q8_block(silu_(sum / (float) HC), a.loq + k * LR + (r & ~31), a.lod + k * (LR / 32) + r / 32);
         }
     }
+    if (a.prof) { __syncthreads(); if (t == 0) c3 = clock64(); }
     grid_sync(a.bar, a.err, grid);
+    if (a.prof) { __syncthreads(); if (t == 0) c4 = clock64(); }
     // ---------------- up
     if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
     for (int e = t; e < T * LR / 4; e += H_DT) reinterpret_cast<int*>(&lq[0][0])[e] = __ldcg(reinterpret_cast<const int*>(a.loq) + e);
@@ -309,7 +508,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     }
     // ---------------- up, share vb = 32 columns b
     vb = blockIdx.x;
-    do {
+    if (vb < H_BLOCKS) do {
     if (vb != blockIdx.x) {
         __syncthreads();   // the last share is done with gs / ms
         load_up(vb);
@@ -362,7 +561,9 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     }
     if (!a.q8) continue;
     __syncthreads();
-    static_assert(H_UPC == 32, "one q8_1 block per token per up block");
+    // the tail needs up blocks of exactly 32 columns: the GEMVs read mixed as q8_1, and its 32-value groups do not
+    // align to wider blocks. A wider shape (FNX_HC640's 40) leaves mixed to a separate quantize_q8_1 launch instead.
+    if constexpr (H_UPC == 32)
     if (warp < T) {
         const float xi = ms[warp][lane];
         const float amax = wmax(fabsf(xi)), sm = wsum(xi);
@@ -377,19 +578,60 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
     }
     } while (WALK && (vb += grid) < H_BLOCKS);
+    if (a.prof) { __syncthreads(); if (t == 0) {
+        c5 = clock64();
+        unsigned long long* p = a.prof + (size_t) blockIdx.x * 6;
+        p[0] = c0, p[1] = c1, p[2] = c2, p[3] = c3, p[4] = c4, p[5] = c5;
+        // per-launch sums over the grid at [g*6+2 .. +6], the launch counter at [g*6+1]: what hc_profile_summary turns
+        // into a per-launch mean. A block's own clock64 readings share a SM's counter, so its phase's delta is one
+        // trustworthy number; summing them over the grid and dividing by the launches needs no extra synchronization
+        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 2), c1 - c0);
+        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 3), c2 - c1);
+        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 4), c3 - c2);
+        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 5), c4 - c3);
+        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 6), c5 - c4);
+        if (blockIdx.x == 0) {   // [g*6+0] = last launch's T, [g*6+1] = launch counter
+            a.prof[(size_t) gridDim.x * 6] = (unsigned long long) T;
+            a.prof[(size_t) gridDim.x * 6 + 1] = (unsigned long long) (atomicAdd((unsigned*) (a.prof + (size_t) gridDim.x * 6 + 1), 1u) + 1u);
+        }
+    } }
 }
 
-// one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
-template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid) {
+// one: k_hc's one-barrier form (built for windows of up to 8 rows); flat: its two-barrier form with the down part's
+// flat windows (also T <= 8, and only worth it when the grid is short of H_BLOCKS, which is what makes the walk).
+// split (FNX_HC_SPLIT): two launches with no grid barrier at all, the down part then the one form's reduce + up part.
+// grid: the card's, from hc_prepare
+template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, bool flat, bool split = false) {
     if constexpr (T <= 8) {
+        if (split) {
+            // FNX_HC_SPLIT: every one of the 80 shares runs once, in its own block, no spin barrier, no walk's second
+            // turn: the down half lands part / ssp, stream ordering hands them to the reduce + up half. The reduce is
+            // the one form's, redone in each block (its sums are the same ones); prof stamps are off, they would
+            // describe the two halves against one launch's phase table
+            HcArgs d = a, u = a;
+            d.phase = 1, u.phase = 2;
+            d.prof = u.prof = nullptr;
+            k_hc<T, true, false, false><<<H_BLOCKS, H_DT, 0, st>>>(d);
+            k_hc<T, true, false, false><<<H_BLOCKS, H_DT, 0, st>>>(u);
+            return;
+        }
+        // Flat pays off only on wide windows: one launch of each form in the harness measured grouped -> flat -3.0% at
+        // T 2, -1.6% at T 4, -13.2% at T 6, -7.0% at T 8, and the no-spec ruler (T 1) measured a whole round 12.33 ms in
+        // the one form against 12.88 ms in the flat one. The window count does not explain it (it follows the read's
+        // rows, 68 either way): the flat form's two slots cost shared memory and a barrier a narrow read cannot
+        // amortize. Take it from T 5 up, which is where the engine's verify windows actually live.
+        if (flat && !one && grid < H_BLOCKS && T >= 5) {
+            k_hc<T, false, true, true><<<grid, H_DT, 0, st>>>(a);
+            return;
+        }
         if (one) {
-            if (grid < H_BLOCKS) k_hc<T, true, true><<<grid, H_DT, 0, st>>>(a);
-            else k_hc<T, true, false><<<grid, H_DT, 0, st>>>(a);
+            if (grid != H_BLOCKS) k_hc<T, true, true, false><<<grid, H_DT, 0, st>>>(a);
+            else k_hc<T, true, false, false><<<grid, H_DT, 0, st>>>(a);
             return;
         }
     }
-    if (grid < H_BLOCKS) k_hc<T, false, true><<<grid, H_DT, 0, st>>>(a);
-    else k_hc<T, false, false><<<grid, H_DT, 0, st>>>(a);
+    if (grid != H_BLOCKS) k_hc<T, false, true, false><<<grid, H_DT, 0, st>>>(a);
+    else k_hc<T, false, false, false><<<grid, H_DT, 0, st>>>(a);
 }
 
 }  // namespace

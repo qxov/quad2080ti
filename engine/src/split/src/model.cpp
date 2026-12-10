@@ -4,6 +4,7 @@
 #include "expert_residency.hpp"
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
+#include "tensor_convert.hpp"   // conv::bf16_source / conv::convert_bf16: the router's bf16 rows (k_router_route's bf16 path)
 
 #include "store.hpp"
 #if FNX_HIP
@@ -668,6 +669,25 @@ struct Up {
         h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + t2.ne[0] * t2.ne[1]);
         return put<float>(h.data(), h.size() * 4);
     }
+    // the same for a router whose GGUF rows were bf16 (their backup in the Gguf): the f32 matrix for the prefill and the probe,
+    // plus w.bf the same rows as bf16 codes for k_router_route's bf16 path. Bit-identical either way: the unpack is exact.
+    float* f32_cat_bf16(const Tensor& t1, const Tensor& t2, size_t row_floats, LayerW& w, const Gguf& gg) {
+        if (t1.type != T_F32 || t2.type != T_F32 || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+        if ((size_t) t1.ne[0] != row_floats)
+            throw std::runtime_error(t1.name + " is " + std::to_string(t1.ne[0]) + " floats a row, not the " + std::to_string(row_floats) +
+                                     " its reader takes");
+        std::vector<float> h1, h2, h;
+        std::vector<uint16_t> b1, b2;
+        conv::convert_bf16(t1, gg, h1, b1);
+        conv::convert_bf16(t2, gg, h2, b2);
+        h = h1;
+        h.insert(h.end(), h2.begin(), h2.end());
+        float* f32 = put<float>(h.data(), h.size() * 4);
+        std::vector<uint16_t> hb = b1;
+        hb.insert(hb.end(), b2.begin(), b2.end());
+        w.router_bf = put<uint16_t>(hb.data(), hb.size() * 2);
+        return f32;
+    }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
         const TypeInfo ti = block32(t);
@@ -792,7 +812,7 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 static std::vector<std::pair<size_t, size_t>> g_layer_exp_sizes;
 
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+               Store* store, bool host_experts, const Gguf& gg) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -857,7 +877,23 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             throw std::runtime_error("fnx: " + gi.name + " holds " + std::to_string(gi.ne[1]) + " rows and " + gs.name + " " +
                                      std::to_string(gs.ne[1]) + ", not the " + std::to_string(NEXP) +
                                      " gate rows and 1 shared row k_router_route reads");
-        w.router = up.f32_cat(gi, gs, N);
+        if (gi.type == T_BF16 && gs.type == T_BF16) {
+            // bf16 in the file: keep the rows raw for the router kernel's bf16 path and make the f32 copy here
+            std::vector<float> h((size_t) (NEXP + 1) * N);
+            const uint16_t* a = (const uint16_t*) gi.data;
+            for (size_t i = 0; i < (size_t) NEXP * N; ++i) { const uint32_t x = (uint32_t) a[i] << 16; std::memcpy(&h[i], &x, 4); }
+            const uint16_t* b = (const uint16_t*) gs.data;
+            for (size_t i = 0; i < (size_t) N; ++i) { const uint32_t x = (uint32_t) b[i] << 16; std::memcpy(&h[(size_t) NEXP * N + i], &x, 4); }
+            w.router = up.put<float>(h.data(), h.size() * 4);
+            std::vector<uint16_t> hb((size_t) (NEXP + 1) * N);
+            std::memcpy(hb.data(), gi.data, (size_t) NEXP * N * 2);
+            std::memcpy(hb.data() + (size_t) NEXP * N, gs.data, (size_t) N * 2);
+            w.router_bf = up.put<uint16_t>(hb.data(), hb.size() * 2);
+        } else if (conv::bf16_source(gg, gi.name) == (size_t) N * NEXP * 2 && conv::bf16_source(gg, gs.name) == (size_t) N * 2)
+            // the GGUF carried bf16 rows, converted to F32 at load (the loader's backup): the decode router reads the
+            // bf16 codes themselves, half the bus traffic; the f32 copy stays for the prefill's sgemm and the probe
+            w.router = up.f32_cat_bf16(gi, gs, N, w, gg);
+        else w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
             w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
@@ -1771,7 +1807,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                          how == Load::HOLD || !resident.empty(), g);
             } catch (const std::exception& e) {
                 errs[c] = e.what();
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1780,6 +1816,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+    {   // one line that proves the load path: the bf16 router rows exist only when the file's routers were BF16
+        size_t nbf = 0;
+        for (const auto& kv : g.bf_backups()) nbf += kv.second.size();
+        std::fprintf(stderr, "fnx: router bf16 rows at load: %.1f MiB (%s)\n", nbf / 1e6,
+                     nbf ? "a bf16 copy went to every card" : "the file's routers were not BF16: f32 only");
+    }
+    g.free_bf_backups();   // every card has its router's bf16 copy: the load-time backup is done
     // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
     // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
     for (int s = 0; s < g.shards(); ++s) {
@@ -1951,7 +1994,7 @@ void card_ptrs(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv);
     for (LayerW& w : c.L) {
         for (int h = 0; h < 2; ++h) f(w.hc_norm[h]), q8(w.hc_down[h]), q8(w.hc_up[h]), f(w.hc_inj[h]);
-        f(w.router), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
+        f(w.router), f(w.router_bf), dw(w.qkv), dw(w.z), dw(w.ssm_out), dw(w.qkvz), f(w.ab), f(w.conv), f(w.alpha), f(w.beta), f(w.ssm_a),
             f(w.dt_bias), f(w.ssm_norm);
         dw(w.wq), dw(w.wk), dw(w.wv), dw(w.wo), f(w.q_norm), f(w.k_norm), f(w.idx_wq), f(w.idx_wk), dw(w.idx_qk), f(w.idx_qn),
             f(w.idx_kn);
@@ -1961,7 +2004,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_dn) f(p);
 }
 #if !FNX_27B
-static_assert(sizeof(LayerW) == 952, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+static_assert(sizeof(LayerW) == 960, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace
 

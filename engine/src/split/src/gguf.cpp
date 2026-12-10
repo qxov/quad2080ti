@@ -161,6 +161,9 @@ void Gguf::convert_small_tensors() {
         }
         const uint32_t want = conv::wanted_type(t.name);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
+        // a BF16 router converted to F32: keep the file's rows, the decode router kernel reads bf16 codes directly
+        // (an exact unpack), so model.cpp can put a bf16 copy on each card without rounding a value anywhere
+        if (t.type == T_BF16 && want == T_F32 && conv::is_router_name(t.name)) bf_backups_[t.name].assign(t.data, t.data + t.nbytes);
         owned_.emplace_back();
         jobs.push_back({&t, want, false, &owned_.back()});
     }

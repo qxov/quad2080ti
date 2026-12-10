@@ -3,14 +3,12 @@
 // The prompt GDN's recurrence for one card's slice, random inputs of the model's shapes (q, k unit rows, gates from ab / dt_bias / A as
 // k_gdn_ch_prep makes them): the existing sub-chunk path (k_gdn_ch_prep + k_gdn_ch_rec, fp32 on the CUDA cores) and Strata's tensor-core scan
 // (gdn_tc_run, f16 hi / lo split products) from the same state, compared on the outputs and the end state, and timed (the two launches each).
-// Compiles kernels.cu's part 4 as one translation unit with its own main, so the kernels in the anonymous namespace are reachable.
-#define FNX_KPART 4
-#include "../src/kernels.cu"
+// Compiles the whole kernel world (src/kernels_all.cu) as one translation unit with its own main, so the kernels in
+// the anonymous namespaces are reachable.
+#include "../src/kernels_all.cu"
 
 #include <cstdint>
 #include <random>
-
-namespace fnx { std::vector<Q8Twin>& q8_twins() { static std::vector<Q8Twin> v; return v; } }   // part 0 has it; nothing here registers a twin
 
 namespace {
 using namespace fnx;

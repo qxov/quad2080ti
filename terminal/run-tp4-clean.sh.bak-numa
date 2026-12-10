@@ -1,0 +1,11 @@
+#!/bin/sh
+# TP4, clean config: only the options the split engine actually uses stay as flags; everything the main engine's
+# option set spelled out is either the split default (left implicit) or expressed once as an FNX_* env knob.
+#   prefill 768 -> FNX_PF_ROWS=768 (a numeric --prefill/--prefill-pipe would set the same knob)
+#   threads 12  -> FNX_CPU_THREADS=12
+#   cache       -> --conversation-cache-* mapped to FNX_CACHE_SLOTS / FNX_PARK_MIN / FNX_PARK_GAIN
+# Listens on 0.0.0.0:8083 (the usual port): stop the old 8083 server first; the four cards must be free.
+# Stop: close this window, or: pkill -f 'serve/server.py.*strata-iq3_s-tp4.clean'
+cd /home/akuksov/projects/quad2080ti/tirex999/STRATA-TP-4 || exit 1
+exec /home/akuksov/projects/quad2080ti/tirex999/STRATA/terminal/.venv/bin/python terminal/serve/server.py \
+  --engine strata --config terminal/strata-iq3_s-tp4.clean.json --host 0.0.0.0 --port 8083 "$@"

@@ -1,6 +1,9 @@
-// Dense Q8_0 matrix x up to MAXT q8_1 rows, from the split layout (int8 rows, f16 scale per 32) (included by
-// kernels.cu). Each lane takes 16 columns per step (one 16-byte load per row), each warp Q8S_R rows, so a lane's
+// Dense Q8_0 matrix x up to MAXT q8_1 rows, from the split layout (int8 rows, f16 scale per 32) (included by the
+// kernel families). Each lane takes 16 columns per step (one 16-byte load per row), each warp Q8S_R rows, so a lane's
 // activation values are loaded once per step for all its rows. Fewer rows per warp for small matrices: more blocks.
+// Two families include it (kernels/kdense.cu and kernels/kmoe.cu: moe_q4k's shexp down reuses q8s_block), so the
+// include guard also makes src/kernels_all.cu expand it once.
+#pragma once
 namespace {
 
 constexpr int Q8S_THREADS = 256, Q8S_SEGS = 3;
@@ -94,6 +97,43 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
                         s = __dp4a(w[r].z, a[tt][2], s);
                         s = __dp4a(w[r].w, a[tt][3], s);
                         acc[r][t0 + tt] = fmaf(dw[r] * da[tt], (float) s, acc[r][t0 + tt]);
+                    }
+                }
+            }
+        }
+    } else if constexpr (T >= 5) {
+        // T=5 and more: staging all T activation lines in registers takes 66+ regs a lane (a quarter of
+        // the resident threads an SM drops), and the weight load is issued only after them. Issue each
+        // row's weight first, then dot each activation line as it arrives: the live state stays small
+        // and the weight stream gets the latency cover it needs (q8s_bench, card 3, T=7: lm 393 -> 329,
+        // qkvz 92.6 -> 75.6; the unroll-1 keeps the register set small enough for the small grids)
+#pragma unroll 1
+        for (int c = lane * 16; c < cols; c += 512) {
+            const int b = c >> 5, half = (c >> 4) & 1;
+#pragma unroll
+            for (int r = 0; r < Q8S_R; ++r) {
+                if (row0 + r >= rows) break;
+                const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+                const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    int s;
+                    if constexpr (SPLIT) {
+                        const int4 v = *reinterpret_cast<const int4*>(tq + (size_t) t * cols + c);
+                        s = __dp4a(w.x, v.x, 0);
+                        s = __dp4a(w.y, v.y, s);
+                        s = __dp4a(w.z, v.z, s);
+                        s = __dp4a(w.w, v.w, s);
+                        acc[r][t] = fmaf(dw * td[(size_t) t * nb + b], (float) s, acc[r][t]);
+                    } else {
+                        // yb's qs sits at a 4-byte offset in the 36-byte block: 32-bit loads, as the T<5 path
+                        const block_q8_1* yb = y + (size_t) t * nb + b;
+                        const int* qs = reinterpret_cast<const int*>(yb->qs) + half * 4;
+                        s = __dp4a(w.x, qs[0], 0);
+                        s = __dp4a(w.y, qs[1], s);
+                        s = __dp4a(w.z, qs[2], s);
+                        s = __dp4a(w.w, qs[3], s);
+                        acc[r][t] = fmaf(dw * __low2float(yb->ds), (float) s, acc[r][t]);
                     }
                 }
             }

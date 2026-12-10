@@ -76,7 +76,7 @@ endif()
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu
-    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/lookup.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
 list(APPEND _sp_engine ${_sp}/../dsv41/ds4_gguf_cpu.cpp ${_sp}/../dsv41/ds4_gg_cpu.cpp ${_sp}/../dsv41/vendor/exl3_cpu.cpp)   # the TP patch: the CPU MoE lane uses the DeepSeek GGUF helpers (deleted upstream e5806740a, restored from history)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
@@ -86,21 +86,20 @@ if(_fnx_hip)
 else()
   set(_fnx_lang CUDA)
 endif()
-set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
+set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/session.cpp ${_sp}/src/lookup.cpp ${_sp}/src/batch.cpp
                             ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
 endif()
-# kernels.cu is compiled in nine parts (FNX_KPART), each with its share of the launchers, so the build runs in parallel
-set(_sp_kparts "")
-foreach(_p RANGE 0 8)
-  set(_f ${CMAKE_CURRENT_BINARY_DIR}/kernels_p${_p}.cu)
-  file(GENERATE OUTPUT ${_f} CONTENT "#define FNX_KPART ${_p}\n#include \"${_sp}/src/kernels.cu\"\n")
-  if(_fnx_hip)
-    set_source_files_properties(${_f} PROPERTIES LANGUAGE HIP GENERATED TRUE)
-  endif()
-  list(APPEND _sp_kparts ${_f})
-endforeach()
+# the kernels are one TU per family (src/kernels/: the former kernels.cu, whose nine FNX_KPART copies recompiled the
+# whole device code for every part). Editing a family's header now rebuilds one object (hc.cuh: kernels/khc.cu only),
+# and the families compile in parallel
+set(_sp_kparts
+    ${_sp}/src/kernels/kquant.cu ${_sp}/src/kernels/kdense.cu ${_sp}/src/kernels/kmoe.cu ${_sp}/src/kernels/khc.cu
+    ${_sp}/src/kernels/kgdn.cu ${_sp}/src/kernels/kattn.cu ${_sp}/src/kernels/kring.cu)
+if(_fnx_hip)
+  set_source_files_properties(${_sp_kparts} PROPERTIES LANGUAGE HIP)
+endif()
 
 # DFlash2 on the split (src/split/src/df2_bridge.*): the main tree's drafter (src/core/dflash2.cpp, bind() compiled out: it copies head rows between cards with
 # the peer API, which this engine never calls) and its kernels, in a library of their own; the fnx sources see only df2_bridge.hpp. CUDA builds of the split
@@ -189,6 +188,13 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(split_${_tt} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME split_${_tt} COMMAND split_${_tt})
   endforeach()
+  # the prompt-lookup drafts (src/lookup.cpp) against a rule written out twice: its own target because it links
+  # the source it tests, and no card count of its own to be compiled for
+  add_executable(split_lookup_test ${_sp}/tools/lookup_test.cpp ${_sp}/src/lookup.cpp)
+  target_include_directories(split_lookup_test PRIVATE ${_sp}/src ${_sp}/tools)
+  target_compile_features(split_lookup_test PRIVATE cxx_std_17)
+  set_target_properties(split_lookup_test PROPERTIES CUDA_ARCHITECTURES OFF)
+  add_test(NAME split_lookup_test COMMAND split_lookup_test)
   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
   add_executable(split_convert_dump ${_sp}/tools/convert_dump.cpp ${_sp}/src/gguf.cpp)
   target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools)

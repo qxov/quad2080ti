@@ -281,6 +281,35 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     t.offset = 0;
 }
 
+// a router name (k_router_route's matrix and the shared expert's gate row)
+inline bool is_router_name(const std::string& name) {
+    auto ends = [&](const char* s) { const size_t l = std::strlen(s); return name.size() >= l && name.compare(name.size() - l, l, s) == 0; };
+    return ends(".ffn_gate_inp.weight") || ends(".ffn_gate_inp_shexp.weight");
+}
+
+// the GGUF backup of a router converted BF16 -> F32 at load (gguf.cpp keeps it): a bf16 tensor's byte count when the file's rows were bf16
+// codes, 0 when the file held them some other way. k_router_route reads bf16 rows directly (its bf16 -> f32 unpack is exact), so
+// a bf16-source router's logits are bit-identical to the f32 copy's while half the bytes move over the bus.
+inline size_t bf16_source(const Gguf& g, const std::string& name) {
+    if (!is_router_name(name)) return 0;
+    const auto it = g.bf_backups().find(name);
+    return it == g.bf_backups().end() ? 0 : it->second.size();
+}
+
+// t (F32, whose bf16 rows the loader backed up) as f32 values plus those codes: `f` the ne0*ne1 floats, `bf` ne0*ne1 of them.
+// Throws when the backup is missing or of another size; bf16_source() answers 0 before that case exists.
+inline void convert_bf16(const Tensor& t, const Gguf& g, std::vector<float>& f, std::vector<uint16_t>& bf) {
+    const size_t n = (size_t) t.ne[0] * t.ne[1];
+    if (t.type != T_F32 || t.nbytes != n * 4) throw std::runtime_error(t.name + ": convert_bf16 wants an F32 tensor of ne0*ne1 values");
+    const auto it = g.bf_backups().find(t.name);
+    if (it == g.bf_backups().end() || it->second.size() != n * 2) throw std::runtime_error(t.name + ": no bf16 backup of the right size");
+    f.resize(n);
+    bf.resize(n);
+    std::memcpy(bf.data(), it->second.data(), n * 2);
+    const uint16_t* b = bf.data();
+    for (size_t i = 0; i < n; ++i) { const uint32_t x = (uint32_t) b[i] << 16; std::memcpy(&f[i], &x, 4); }
+}
+
 // Strata's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two
 // Q4_0 blocks (32 values in 18 bytes: f16 d, nibble i of the low half = value i, of the high half = value i + 16, meaning (nibble - 8) * d).
 // Lossless: nibble = code + 7 gives (code + 7 - 8) * d, the same product. The engine's Q4_0 kernels then read it (the draft layer's

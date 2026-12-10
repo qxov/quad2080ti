@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../src/gguf.hpp"
+#include "../src/tensor_convert.hpp"   // conv::bf16_source / conv::convert_bf16: a router's bf16 backup
 
 namespace {
 
@@ -113,6 +114,7 @@ int main() {
         ts.push_back(bf16_matrix(p + "attn_q.weight", 256, 24));       // BF16 -> Q8_0
         ts.push_back(q6k_matrix(p + "attn_k.weight", 256, 16));        // Q6_K -> Q8_0
         ts.push_back(bf16_matrix(p + "ffn_gate_inp.weight", 64, 8));   // BF16 -> F32
+        ts.push_back(bf16_matrix(p + "ffn_gate_inp_shexp.weight", 64, 1));  // the shared expert's gate row: BF16 -> F32
     }
     ts.push_back(raw("blk.3.ffn_down_exps.weight", fnx::T_Q2_0, 64, 6, 64, 18));      // Q2_0 -> Q4_0 blocks
     ts.push_back(raw("blk.4.attn_v.weight", fnx::T_Q8_0, 32, 4, 32, 34));             // already Q8_0: not converted
@@ -123,7 +125,7 @@ int main() {
     fnx::Gguf serial(path);
     setenv("STRATA_CONVERT_THREADS", "8", 1);
     fnx::Gguf parallel(path);
-    check(serial.converted() == 24 * 3 + 2 + 0 && serial.converted() > 0, "the single-threaded load converts 24 x 3 dense tensors, the Q2_0 one and the embedding table: " + std::to_string(serial.converted()));
+    check(serial.converted() == 24 * 4 + 2 + 0 && serial.converted() > 0, "the single-threaded load converts 24 x 4 dense tensors (a router and its shexp row in each), the Q2_0 one and the embedding table: " + std::to_string(serial.converted()));
     check(serial.converted() == parallel.converted(), "the same number of tensors converted");
     check(serial.tensors().size() == parallel.tensors().size(), "the same tensors");
     for (const auto& kv : serial.tensors()) {
@@ -145,6 +147,28 @@ int main() {
         std::memcpy(&got0, parallel.t("blk.0.ffn_gate_inp.weight").data, 4);
         check(src.name == "blk.0.ffn_gate_inp.weight" && want0 == got0, "the router's first value is the BF16 source's");
     }
+    {   // the bf16 rows a router's conversion keeps (model.cpp puts them on every card for k_router_route's bf16 path)
+        const fnx::Tensor& r = parallel.t("blk.0.ffn_gate_inp.weight");
+        check(fnx::conv::is_router_name(r.name), "ffn_gate_inp.weight names a router");
+        check(fnx::conv::bf16_source(parallel, r.name) == r.nbytes / 2, "the router's BF16 -> F32 conversion keeps the file's rows: " +
+                                                                            std::to_string(fnx::conv::bf16_source(parallel, r.name)) +
+                                                                            " bytes for a " + std::to_string(r.nbytes) + "-byte F32 tensor");
+        std::vector<float> fv;
+        std::vector<uint16_t> bf;
+        fnx::conv::convert_bf16(r, parallel, fv, bf);
+        const Spec& src = ts[3];
+        check(bf.size() * 2 == src.data.size() && std::memcmp(bf.data(), src.data.data(), src.data.size()) == 0,
+              "the backup is the file's bf16 bytes, unchanged");
+        // bf16_source counts BYTES: model.cpp's card path (which puts router_bf on the card) compares it with the
+        // value counts times 2, and getting that comparison wrong leaves router_bf null: no bf16 path, no error anywhere
+        check(fnx::conv::bf16_source(parallel, "blk.0.ffn_gate_inp_shexp.weight") == 64 * 1 * 2,
+              "the shexp row of 64 values keeps 128 backup bytes");
+        const float* f32 = (const float*) r.data;
+        bool same = fv.size() * 4 == r.nbytes;
+        for (size_t i = 0; same && i < fv.size(); ++i) same &= std::memcmp(&fv[i], &f32[i], 4) == 0;
+        check(same, "convert_bf16's f32 values are the converted tensor's, bit for bit");
+    }
+    check(fnx::conv::bf16_source(parallel, "blk.0.attn_q.weight") == 0, "a BF16 tensor that is not a router keeps no backup (Q8_0 has no bf16 path)");
     check(parallel.t("blk.3.ffn_down_exps.weight").type == fnx::T_Q4_0, "the routed Q2_0 tensor is Q4_0 blocks");
     check(parallel.t("blk.4.attn_v.weight").shard == 0, "a tensor already in the wanted type stays in the file");
 

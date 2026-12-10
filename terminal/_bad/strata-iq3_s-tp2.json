@@ -1,0 +1,51 @@
+{
+ "cwd": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP/terminal",
+ "tokenizer": "/home/akuksov/projects/quad2080ti/tirex999/Strata-data/packs/iq3_s/tokenizer",
+ "model_name": "qwen3.8-flash-next-iq3_s",
+ "log": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP/terminal/strata-iq3_s-tp2.log",
+ "lib_dirs": ["/home/akuksov/projects/quad2080ti/tirex999/STRATA/terminal/.venv/lib/python3.13/site-packages/nvidia/cu13/lib"],
+ "port": 8083,
+ "host": "0.0.0.0",
+ "gpu": [0, 3],
+ "gpus_asked": true,
+ "exe": "/home/akuksov/projects/quad2080ti/tirex999/STRATA-TP/terminal/engine/strata-split-2-sm75",
+ "args": [
+  "--native", "/home/akuksov/projects/quad2080ti/tirex999/Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "--mtp", "/home/akuksov/projects/quad2080ti/tirex999/Strata-data/mtp/rt",
+  "--max-context", "262144",
+  "--spec", "6",
+  "--lookup", "15",
+  "--conversation-cache-mib", "4096",
+  "--batch", "1",
+  "--vision"
+ ],
+ "env": {
+  "FNX_MAX_CTX": "262144",
+  "FNX_ARENA": "0",
+  "FNX_EXPERT_RAM_GIB": "0",
+  "FNX_VRAM_RESERVE_GIB": "7.6",
+  "FNX_MAX_HOST_RAM_GIB": "22.0",
+  "FNX_RAM_LIMIT_GB": "32",
+  "FNX_SWAP_THRESH": "2",
+  "FNX_SWAP_CAP": "1",
+  "FNX_SWAP_SLOTS": "256",
+  "FNX_PLE_PREFAULT_GIB": "0.5",
+  "FNX_PF_ROWS": "1024",
+  "FNX_PF_GDN_CHUNK": "0",
+  "FNX_ARCH_MODE": "auto",
+  "FNX_SPEC_DRAFTS": "6",
+  "FNX_CPU_MOE": "1",
+  "FNX_CPU_THREADS": "12"
+ },
+ "drafting": "mtp",
+ "layer_split": "auto",
+ "parallel": 1,
+ "vision": {
+  "exe": "/home/akuksov/projects/quad2080ti/tirex999/STRATA/terminal/engine/strata-vision",
+  "mmproj": "/home/akuksov/projects/quad2080ti/tirex999/Strata-data/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+  "model": "/home/akuksov/projects/quad2080ti/tirex999/Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "gpu": false,
+  "max_tokens": 300,
+  "threads": 16
+ }
+}

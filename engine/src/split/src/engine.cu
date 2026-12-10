@@ -123,6 +123,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
     int peer_parts = 0;
+    bool bfly_ok = false;   // this box's fast 4-cycle (NVLink pairs + PHB pairs) is fully peer-reachable: the butterfly sum can push
 #if FNX_HIP
     {
         std::vector<int> devs;
@@ -182,6 +183,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             }
         }
         fullmesh_ = all_ok;
+        bfly_ok = NCARD == 4;
+        for (int c = 0; c < NCARD && bfly_ok; ++c) {   // the butterfly needs only the two partner links to be peers
+            const int np = NCARD - 1 - c, pp = c ^ 1;
+            if (!edge[c][np] || !edge[np][c] || !edge[c][pp] || !edge[pp][c]) bfly_ok = false;
+        }
         std::string tbl = "fnx: P2P probe (devs";
         for (int c = 0; c < NCARD; ++c) tbl += " " + std::to_string(m.cards[c].dev);
         tbl += "):";
@@ -366,8 +372,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-        if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
-        b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
+        if (peer_on && ((peer_parts & 1) || bfly_ok)) b->ring.pk = pxalloc((size_t) 4 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+        b->att_ring.in = (pedge_ag || (peer_on && (peer_parts & 2))) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
         if (env_int("FNX_CPU_MOE", 0) != 0 && !w.cpu_host_gu.empty()) {
@@ -595,6 +601,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
+        cb_[c]->ring.bfly = bfly_ok && cb_[c]->ring.pk != nullptr && !cb_[c]->ring.f32;
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
@@ -1184,6 +1191,7 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
+    else if (T <= 8) kq_gemv_multi(W.type, W.p, W.row_bytes, W.n_out, W.n_in, y, T, out, W.n_out, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
@@ -1236,7 +1244,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
-    router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
+    router_route(L.router, L.router_bf, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, b.d_cpu_box);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);

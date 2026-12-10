@@ -33,7 +33,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
         return;
     }
 
-    // 1. 全体減衰: 1/8減衰 (freq -= max(1, freq >> 3)) で一時休止中の現役1軍が即座に0へ落ちるのを防ぐ
+    // 1. global decay: 1/8 decay (freq -= max(1, freq >> 3)) so a temporarily idle first-tier does not drop straight to 0
     for (int x = lane; x < NEXP; x += 32) {
         const int gx = base + x;
         const int f = freq[gx];
@@ -41,14 +41,14 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
     __syncwarp();
 
-    // 2. 層あたり64B (NEXP/8 byte = uint32_t x 16) のビットフラグ連続発火フィルタ（未発火エキスパートへのつられ加算ゼロ）
+    // 2. per-layer 64B (NEXP/8 bytes = uint32_t x 16) streak-fire bitmask filter (no streak bonus carried over to experts that did not fire)
     __device__ static uint32_t win_mask[NL][16];
     __shared__ uint32_t step_mask[16];
 
     if (lane < 16) step_mask[lane] = 0u;
     __syncwarp();
 
-    // 単発発火は +80、前ステップの64Bマスクにも居た連続発火は +140 (3連続で 80->210->255 到達)
+    // a single fire is +80, a streak fire that was also in the previous step's 64B mask is +140 (three in a row reach 80->210->255)
     const int base_grav = 80;
     const int streak_bonus = 60;
 
@@ -58,7 +58,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             if (w >= 0 && w < NEXP) {
                 const int g = base + w;
                 const int s = ec.slot_of[g];
-                if (s >= s0) ec.ref[s] = 2; // 今ステップで使用中の1軍をロック
+                if (s >= s0) ec.ref[s] = 2; // lock the first-tier in use this step
                 const uint32_t w_word = win_mask[layer][w >> 5];
                 const int add_g = ((w_word >> (w & 31)) & 1u) ? (base_grav + streak_bonus) : base_grav;
                 freq[g] = min(255, freq[g] + add_g);
@@ -68,13 +68,13 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
     __syncwarp();
 
-    // 直近ステップの発火ビットマスク(64B)で上書き更新（OR累積による512bit飽和を防止）
+    // overwrite with the last step's fire bitmask (64B) (to prevent 512-bit saturation from OR accumulation)
     if (lane < 16) {
         win_mask[layer][lane] = step_mask[lane];
     }
     __syncwarp();
 
-    // 3. スコア255到達エキスパートの昇格（現役1軍の保護壁: 使用中 ref==2 を除外し、min_sc < 64 の冷えた枠のみ入れ替え）
+    // 3. promote experts whose score reached 255 (active first-tier protection wall: skip the in-use ref==2, swap only cold slots with min_sc < 64)
     const int cap = (swap_cap > 0) ? swap_cap : 1;
     int k = 0;
     if (lane == 0) {
@@ -88,7 +88,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             int min_sc = 999999;
             for (int i = 0; i < n; ++i) {
                 const int cand = s0 + i;
-                if (ec.ref[cand] == 2) continue; // 今ステップでHITしている現役1軍は絶対に追い出さない
+                if (ec.ref[cand] == 2) continue; // never evict a first-tier that HIT this step (ref 2)
                 const int co = ec.owner[cand];
                 if (co == -2) continue;
                 const char* cat = ec.pool[p] + (size_t) (cand - ec.s0[p]) * ec.slot_bytes[p];
@@ -99,18 +99,18 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
                     victim = cand;
                 }
             }
-            // 最も冷えている1軍でもスコア64以上（直近約10ステップ以内に稼働）なら現役とみなして入れ替えを中止
+            // if even the coldest first-tier scores 64 or more (active within roughly the last 10 steps), treat it as active and stop swapping
             if (victim < 0 || min_sc >= 64) break;
 
             if (const int o = ec.owner[victim]; o >= 0) {
                 ec.slot_of[o] = -1;
                 ec.ep_gu[o] = ec.host_gu[o];
                 ec.ep_dn[o] = ec.host_dn[o];
-                freq[o] = 32; // 退避した元1軍も完全0にはせず余熱を残す
+                freq[o] = 32; // an evicted former first-tier keeps residual warmth, not a full 0
             }
             ec.owner[victim] = -2;
             ec.ref[victim] = 2;
-            freq[g] = 192; // 昇格した新1軍に初期保護スコア192を付与
+            freq[g] = 192; // the newly promoted first-tier gets an initial protection score of 192
             list[1 + k] = (victim << 16) | (g & 0xffff);
             ++k;
         }
@@ -123,13 +123,13 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
     if (lane == 0) list[0] = k;
 }
-template <int T>
-__global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __restrict__ W, const float* __restrict__ x,
-                                                            float* __restrict__ logits, int* __restrict__ topi,
-                                                            float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
-                                                            int* __restrict__ njobs, unsigned* __restrict__ counter,
-                                                            const ExpertCache ec, int layer, int* list, const ShexpUp su,
-                                                            CpuMoeBox* d_cpu_box) {
+template <int T, bool BF>
+__global__ void __launch_bounds__(RR_THREADS) k_router_route(const void* __restrict__ Wv, const float* __restrict__ x,
+                                                             float* __restrict__ logits, int* __restrict__ topi,
+                                                             float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
+                                                             int* __restrict__ njobs, unsigned* __restrict__ counter,
+                                                             const ExpertCache ec, int layer, int* list, const ShexpUp su,
+                                                             CpuMoeBox* d_cpu_box) {
     static_assert(RR_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the router's launch");
     constexpr int NC = N / 4 / 32 / RR_WPR, L = NEXP + 1;   // float4 chunks per lane
     const int nrr = (int) gridDim.x - su.blocks;              // the router's own blocks; the shared expert's after them
@@ -141,10 +141,22 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     const int row = blockIdx.x * RR_ROWS + rw;
     __shared__ float rsum[T][RR_THREADS / 32];
     if (row < L) {
-        const float4* w4 = reinterpret_cast<const float4*>(W + (size_t) row * N) + half * NC * 32;
         float4 wv[NC];
+        if (!BF) {
+            const float4* w4 = reinterpret_cast<const float4*>(static_cast<const float*>(Wv) + (size_t) row * N) + half * NC * 32;
 #pragma unroll
-        for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+            for (int i = 0; i < NC; ++i) wv[i] = __ldg(w4 + i * 32 + lane);
+        } else {
+            // bf16 rows: uint2 = four consecutive weights, the same element groups as the f32 float4s, so the sums
+            // run in the identical order and the logits are bit-identical to the f32 kernel's (bf16 -> f32 is exact)
+            const uint2* w2 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(Wv) + (size_t) row * N) + half * NC * 32;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) {
+                const uint2 u = __ldg(w2 + i * 32 + lane);
+                wv[i] = make_float4(__uint_as_float((u.x & 0xffffu) << 16), __uint_as_float(u.x & 0xffff0000u),
+                                    __uint_as_float((u.y & 0xffffu) << 16), __uint_as_float(u.y & 0xffff0000u));
+            }
+        }
         // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
         // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
 #pragma unroll
@@ -215,40 +227,54 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
         if (lane < TOPK) topw[t * TOPK + lane] = wk / z;
     }
     __syncthreads();
-    // jobs: one per distinct expert, numbered in the order of each expert's first pick; a pair takes the next slot of
-    // its expert's job (the order of a job's rows does not matter)
-    constexpr int P = T * TOPK;
+    __syncthreads();
+    __shared__ int nj;
     __shared__ int firstpair[NEXP], slots[NEXP], jobof[NEXP];
     __shared__ unsigned char first[MAXT * TOPK];
-    for (int x2 = e; x2 < NEXP; x2 += RR_THREADS) {
-        firstpair[x2] = P;
-        slots[x2] = 0;
-    }
-    __syncthreads();
-    if (e < P) atomicMin(&firstpair[ex[e]], e);
-    __syncthreads();
-    if (e < P) first[e] = firstpair[ex[e]] == e;
-    __syncthreads();
-    if (e < P && first[e]) {
-        int j = 0;
-        for (int q = 0; q < e; ++q) j += first[q];
-        jobof[ex[e]] = j;
-        gu[j].w = dn[j].w = ex[e];
-    }
-    __syncthreads();
-    if (e < P) {
-        const int j = jobof[ex[e]], s = atomicAdd(&slots[ex[e]], 1);
-        gu[j].y[s] = e / TOPK;
-        gu[j].out[s] = dn[j].y[s] = dn[j].out[s] = e;
-    }
-    __syncthreads();
-    if (e < P && first[e]) gu[jobof[ex[e]]].n = dn[jobof[ex[e]]].n = slots[ex[e]];
-    __shared__ int nj;
-    if (e == P) {
-        int n = 0;
-        for (int q = 0; q < P; ++q) n += first[q];
-        njobs[0] = nj = n;
-        *counter = 0u;
+    // jobs: one per distinct expert, numbered in the order of each expert's first pick; a pair takes the next slot of
+    // its expert's job (the order of a job's rows does not matter)
+    if (T == 1) {
+        // decode: the top-10 above picks 10 DISTINCT experts (each pick is marked taken), so no pair duplicates to
+        // merge. Job k is expert ex[k] with its single pair (token 0). The general path costs ~0.7 us here in six
+        // __syncthreads + shared-atomic round-trips for work that is trivially 10 global stores; skip all of it.
+        if (e < TOPK) {
+            gu[e].w = dn[e].w = ex[e];
+            gu[e].n = dn[e].n = 1;
+            gu[e].y[0] = 0;
+            gu[e].out[0] = dn[e].y[0] = dn[e].out[0] = e;
+        }
+        if (e == 0) { njobs[0] = TOPK; nj = TOPK; *counter = 0u; }
+    } else {
+        constexpr int P = T * TOPK;
+        for (int x2 = e; x2 < NEXP; x2 += RR_THREADS) {
+            firstpair[x2] = P;
+            slots[x2] = 0;
+        }
+        __syncthreads();
+        if (e < P) atomicMin(&firstpair[ex[e]], e);
+        __syncthreads();
+        if (e < P) first[e] = firstpair[ex[e]] == e;
+        __syncthreads();
+        if (e < P && first[e]) {
+            int j = 0;
+            for (int q = 0; q < e; ++q) j += first[q];
+            jobof[ex[e]] = j;
+            gu[j].w = dn[j].w = ex[e];
+        }
+        __syncthreads();
+        if (e < P) {
+            const int j = jobof[ex[e]], s = atomicAdd(&slots[ex[e]], 1);
+            gu[j].y[s] = e / TOPK;
+            gu[j].out[s] = dn[j].y[s] = dn[j].out[s] = e;
+        }
+        __syncthreads();
+        if (e < P && first[e]) gu[jobof[ex[e]]].n = dn[jobof[ex[e]]].n = slots[ex[e]];
+        if (e == P) {
+            int n = 0;
+            for (int q = 0; q < P; ++q) n += first[q];
+            njobs[0] = nj = n;
+            *counter = 0u;
+        }
     }
     if (!ec.n_slots) {
         if (d_cpu_box && e == 0) d_cpu_box->n_miss = 0;
@@ -303,7 +329,13 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
 }
 
-// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
+// FNX_MD (kernels.cu): the window rows a weight block is decoded against at a time in the down kernels, whose job size
+// is not a template argument. 8 is the widest single pass decode runs at (moe_launch makes h for the whole window when
+// T <= 8); the extra words a held block costs stay in registers.
+constexpr int MD_ROWS = 8;
+
+// rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row. FNX_MD (the default) decodes a weight
+// block once and runs the window's rows against it; FNX_MD=0 calls the single-row dot n times. The two agree in bits.
 template <GgmlType type, int G, int TT>
 __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
                                          int y_stride, float* tmp) {
@@ -316,10 +348,75 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
 #pragma unroll 8
         for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
             const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+#if FNX_MD
+            if constexpr (multi_of<type> && TT >= FNX_MD_MIN) {
+                vdots<type, TT>(wr, [&](int j) { return y + (size_t) ys[j] * y_stride + kby; }, kbx, kqs, n, tmp);
+            } else
+#endif
+            {
 #pragma unroll
-            for (int j = 0; j < TT; ++j)
-                if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+                for (int j = 0; j < TT; ++j)
+                    if (j < n) tmp[j] += vdot<type>(wr, y + (size_t) ys[j] * y_stride + kby, kbx, kqs);
+            }
         }
+}
+
+// The job's n activation rows (each y_stride q8_1 blocks) packed contiguously into shared memory, token j at
+// offset j * y_stride: every weight-row of the block then reads the activation from shared (fast, no L1 sector
+// split) instead of re-reading the same q8_1 blocks once per weight-row from L1. One cooperative pass, one sync.
+template <int TH>
+__device__ __forceinline__ void stage_act(const block_q8_1* y, const int* ys, int n, int y_stride, block_q8_1* s_act) {
+    constexpr int BINT = (int) (sizeof(block_q8_1) / 4);   // 9
+    const int* src = (const int*) y;
+    int* dst = (int*) s_act;
+    for (int b = threadIdx.x; b < n * y_stride; b += TH) {
+        const int t = b / y_stride, blk = b - t * y_stride;
+        const int* s = src + (size_t) ys[t] * y_stride * BINT + blk * BINT;
+        int* d = dst + b * BINT;
+#pragma unroll
+        for (int i = 0; i < BINT; ++i) d[i] = s[i];
+    }
+}
+
+// job_rows with the activation read from shared memory (s_act: token j at j * y_stride) instead of the global y.
+// Same values, same term order -> bit-identical to job_rows.
+template <GgmlType type, int G, int TT>
+__device__ __forceinline__ void job_rows_sm(const char* wr, bool live, int ncols, int n, const block_q8_1* s_act,
+                                            int y_stride, float* tmp) {
+    constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
+    constexpr int per_block = qi / vdr;
+    static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
+    constexpr int bpi = G / per_block;
+    const int gl = threadIdx.x % G, bpr = ncols / qk;
+    if (live)
+#pragma unroll 8
+        for (int kbx = gl / per_block; kbx < bpr; kbx += bpi) {
+            const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
+#if FNX_MD
+            if constexpr (multi_of<type> && TT >= FNX_MD_MIN) {
+                vdots<type, TT>(wr, [&](int j) { return s_act + (size_t) j * y_stride + kby; }, kbx, kqs, n, tmp);
+            } else
+#endif
+            {
+#pragma unroll
+                for (int j = 0; j < TT; ++j)
+                    if (j < n) tmp[j] += vdot<type>(wr, s_act + (size_t) j * y_stride + kby, kbx, kqs);
+            }
+        }
+}
+
+// job_rows that stages the job's activation into shared memory first when use_smem (the block was launched with
+// enough dynamic shared memory), else falls back to the global reads. Bit-identical either way. (Not a pointer
+// check: a zero-size extern __shared__ pointer is non-null, so it cannot signal "no dynamic shared memory".)
+template <GgmlType type, int G, int TT, int TH>
+__device__ __forceinline__ void job_rows_act(const char* wr, bool live, int ncols, int n, const block_q8_1* y,
+                                             const int* ys, int y_stride, block_q8_1* s_act, float* tmp, int use_smem) {
+    if (use_smem) {
+        stage_act<TH>(y, ys, n < TT ? n : TT, y_stride, s_act);   // the block allocated TT rows: nothing past that
+        __syncthreads();
+        job_rows_sm<type, G, TT>(wr, live, ncols, n, s_act, y_stride, tmp);
+    } else
+        job_rows<type, G, TT>(wr, live, ncols, n, y, ys, y_stride, tmp);
 }
 
 // TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
@@ -359,7 +456,7 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
 // gate|up: rows [0, 2 * ffs) of each job [0, *njobs)
 template <GgmlType TA, int G, int TT>
 __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                       const block_q8_1* __restrict__ y, float* __restrict__ out) {
+                                                       const block_q8_1* __restrict__ y, float* __restrict__ out, int use_smem) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
@@ -369,7 +466,8 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
     float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+    extern __shared__ block_q8_1 s_act[];
+    job_rows_act<TA, G, TT, MMVQ_THREADS>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, s_act, tmp, use_smem);
     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
 }
 
@@ -434,6 +532,16 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     const bool live = r < rpb && row < w.nrows;
     if (live) {
         const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+#if FNX_MD
+        if (multi_of<TA> && n >= FNX_MD_MIN_DN) {
+            for (int b0 = 0; b0 < n; b0 += MD_ROWS) {
+                const int nm = min(MD_ROWS, n - b0);      // nb is the block count: this chunk's row count is nm
+                float s[MD_ROWS];
+                unit_dots<TA, DN_U, MD_ROWS>(wr, u, &hq[b0][0], DN_MAXB, nm, s);
+                for (int j = 0; j < nm; ++j) part[b0 + j][threadIdx.x] = s[j];
+            }
+        } else
+#endif
         for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
     }
     __syncthreads();
@@ -506,8 +614,19 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
             if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
         }
         __syncthreads();
-        if (live)
+        if (live) {
+#if FNX_MD
+            if (multi_of<TA> && n >= FNX_MD_MIN_DN) {
+                for (int b0 = 0; b0 < n; b0 += MD_ROWS) {
+                    const int nm = min(MD_ROWS, n - b0);  // nb is the block count: this chunk's row count is nm
+                    float s[MD_ROWS];
+                    unit_dots<TA, DN_U, MD_ROWS>(wr, u, &hq[b0][0], DN_MAXB, nm, s);
+                    for (int j = 0; j < nm; ++j) part[b0 + j][threadIdx.x] = s[j];
+                }
+            } else
+#endif
             for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+        }
         __syncthreads();
         for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
             const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
@@ -544,26 +663,52 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
 #undef FNX_MB
 }
 
+// How much of a block's shared memory the staging may take. It shares the per-block window with the kernel's OWN
+// static arrays, which grow with the window too: the fused gate|up (k_moe_gu_sd) carries dense.cuh's shexp_down_blocks
+// arrays, tq[TT * SH_MAXF] and td[TT * SH_MAXF / 32], so its static shared memory is sizeof(Job) + pad + 288 * TT
+// (measured with cudaFuncGetAttributes: 432 B at TT=1, 1584 B at TT=5, 4752 B at TT=16) against 144 B for k_moe_gu.
+// Asking for the staging plus more than the window leaves is what makes cudaLaunchKernel fail with
+// cudaErrorInvalidValue ("invalid argument"), and the engine reads that at its next ck_launch (moe_mma.cu, which is a
+// plain cudaGetLastError) and blames it on the kernel launched there. 0: the kernel reads the activation globally.
+// (sm_75 gives 49152 B per block without a per-kernel opt-in and 65536 B with one: cudaFuncAttributeMaxDynamic-
+// SharedMemorySize, which has to be set outside a graph capture. Setting it would keep the staging at TT=16 too; the
+// plain window is used here because it needs no capture-sensitive host calls on the hot path.)
+template <GgmlType TA>
+inline size_t gu_smem_limit(int T, bool fused) {
+    static const size_t blk = [] {                              // the device's per-block shared memory window
+        int dev = 0, b = 49152;
+        if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlock, dev);
+        return (size_t) b;
+    }();
+    const size_t st = sizeof(Job) + 16 + (fused ? (size_t) T * (SH_MAXF + sizeof(float) * (SH_MAXF / 32)) : 0);
+    return blk > st ? blk - st : 0;
+}
+
 // the gate|up kernel for a window of T rows (a job holds at most T)
 template <GgmlType TA, int G>
 void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs, const int* njobs, const block_q8_1* y, float* out) {
+    // Stage the window's activation into shared memory (the decode's T-scaling wall): one copy per block, then
+    // every weight-row reads it from shared. 0 when it does not fit -> the kernel falls back to the global reads.
+    size_t smem = (size_t) T * (w.ncols / 32) * sizeof(block_q8_1);
+    if (smem > gu_smem_limit<TA>(T, false)) smem = 0;
+    const int use_smem = smem > 0;
     switch (T) {
-        case 1: k_moe_gu<TA, G, 1><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 2: k_moe_gu<TA, G, 2><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 3: k_moe_gu<TA, G, 3><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 4: k_moe_gu<TA, G, 4><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 5: k_moe_gu<TA, G, 5><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 6: k_moe_gu<TA, G, 6><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 7: k_moe_gu<TA, G, 7><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 8: k_moe_gu<TA, G, 8><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 9: k_moe_gu<TA, G, 9><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 10: k_moe_gu<TA, G, 10><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 11: k_moe_gu<TA, G, 11><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 12: k_moe_gu<TA, G, 12><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 13: k_moe_gu<TA, G, 13><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 14: k_moe_gu<TA, G, 14><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 15: k_moe_gu<TA, G, 15><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
-        case 16: k_moe_gu<TA, G, 16><<<grid, MMVQ_THREADS, 0, s>>>(w, jobs, njobs, y, out); break;
+        case 1: k_moe_gu<TA, G, 1><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 2: k_moe_gu<TA, G, 2><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 3: k_moe_gu<TA, G, 3><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 4: k_moe_gu<TA, G, 4><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 5: k_moe_gu<TA, G, 5><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 6: k_moe_gu<TA, G, 6><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 7: k_moe_gu<TA, G, 7><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 8: k_moe_gu<TA, G, 8><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 9: k_moe_gu<TA, G, 9><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 10: k_moe_gu<TA, G, 10><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 11: k_moe_gu<TA, G, 11><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 12: k_moe_gu<TA, G, 12><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 13: k_moe_gu<TA, G, 13><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 14: k_moe_gu<TA, G, 14><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 15: k_moe_gu<TA, G, 15><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
+        case 16: k_moe_gu<TA, G, 16><<<grid, MMVQ_THREADS, smem, s>>>(w, jobs, njobs, y, out, use_smem); break;
         default: throw std::runtime_error("moe gate|up: T out of range");
     }
 }
@@ -572,7 +717,7 @@ void gu_launch(int T, dim3 grid, cudaStream_t s, const MoeW& w, const Job* jobs,
 // expert's q8s blocks are Q8S_THREADS wide), G lanes a row as k_moe_gu has them, so every row sums its terms in the same order and the answers are the same bits
 template <GgmlType TA, int G, int TT>
 __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows) {
+                                                         const block_q8_1* __restrict__ y, float* __restrict__ out, const ShexpDown sd, int sd_rows, int use_smem) {
     if ((int) blockIdx.y < sd_rows) {
         shexp_down_blocks<TT>(sd, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
         return;
@@ -586,7 +731,8 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
     const bool live = row < w.nrows;
     const int r = live ? row : 0;
     float tmp[TT] = {};
-    job_rows<TA, G, TT>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, tmp);
+    extern __shared__ block_q8_1 s_act[];
+    job_rows_act<TA, G, TT, Q8S_THREADS>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, s_act, tmp, use_smem);
     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
 }
 
@@ -596,7 +742,10 @@ void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int n
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
     const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
     const dim3 grid(gx, njobs_max + sd_rows);
-#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, 0, s>>>(w, jobs, njobs, y, out, sd, sd_rows); break;
+    size_t smem = (size_t) T * (w.ncols / 32) * sizeof(block_q8_1);
+    if (smem > gu_smem_limit<TA>(T, true)) smem = 0;      // fused: the swiglu/down arrays ride in the same block
+    const int use_smem = smem > 0;
+#define FNX_GS(t) case t: k_moe_gu_sd<TA, 32, t><<<grid, Q8S_THREADS, smem, s>>>(w, jobs, njobs, y, out, sd, sd_rows, use_smem); break;
     switch (T) {
         FNX_GS(1) FNX_GS(2) FNX_GS(3) FNX_GS(4) FNX_GS(5) FNX_GS(6) FNX_GS(7) FNX_GS(8)
         FNX_GS(9) FNX_GS(10) FNX_GS(11) FNX_GS(12) FNX_GS(13) FNX_GS(14) FNX_GS(15) FNX_GS(16)

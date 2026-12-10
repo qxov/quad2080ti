@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "env.hpp"
+#include "lookup.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,8 +14,6 @@
 namespace fnx {
 
 namespace {
-constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
-constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
 constexpr size_t PARK_MIN = 1024;   // FNX_PARK_MIN: a conversation shorter than this is read again rather than parked
 constexpr size_t PARK_GAIN = 0;     // FNX_PARK_GAIN: park only after the conversation grew this far past the copy it would supersede
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
@@ -390,26 +389,12 @@ CacheStats Session::cache_stats() const {
 // lookup_drafts with this session's LK, after the draft layer's d1
 std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1) const { return lookup_drafts(ctx, LK_, d1); }
 
-// A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
-// and the drafts are kept, a short match (new code) is mostly a coincidence
-std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
-    std::vector<int> r;
-    if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
-    const size_t n0 = ctx.size() - LOOKUP_N;
-    for (size_t s = n0; s-- > 0;)
-        if (std::equal(ctx.begin() + s, ctx.begin() + s + LOOKUP_N, ctx.begin() + n0)) {
-            if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
-                int m = LOOKUP_N;
-                while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
-                const int k = std::min(lk, std::max(LOOKUP_MIN, m));
-                r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
-            }
-            break;
-        }
-    // an image cell is never a draft (nor anything after it)
-    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
-    return r;
-}
+// the n-gram lookup drafts moved to src/lookup.cpp, with src/lookup.hpp describing FNX_LOOKUP_W, the setting that
+// chooses which earlier match a window reads its drafts from: w = 1, the default, is the function this file used to
+// hold inline, statement for statement, so the default build drafts exactly what it drafted before (the unit test
+// tools/lookup_test.cpp compares the two against each other on random contexts). The cost note that used to sit above
+// it stays true: a window costs what its rows cost (8 rows ~20 ms, 16 ~34), so a longer match only pays when it stands.
+static_assert(fnx::LOOKUP_IMAGE_TOK == Engine::IMAGE_TOK, "the lookup's image cell is the engine's image cell");
 
 Finish Session::generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
                          GenStats& st) {

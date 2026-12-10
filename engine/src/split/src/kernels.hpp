@@ -50,6 +50,9 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+// out[t][r] = W[r] . y[t] for t < n: weight block loaded once for all n rows (k_gemv_kq_m / vdot_multi)
+void kq_gemv_multi(uint32_t type, const void* w, size_t row_bytes, int nrows, int ncols, const void* y, int n, float* out,
+                   int out_stride, void* st);
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 
@@ -72,6 +75,8 @@ void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float*
 // sets the barrier counter in an hc scratch so that it wraps after barriers_left more barriers (2 per read): a test
 // of the wrap (FNX_HC_BAR_WRAP)
 void hc_preset_barrier(float* scratch, unsigned barriers_left);
+// FNX_HC_PROFILE: print the last k_hc launch's per-block phase stamps (down/bar1/reduce/bar2/up); no-op if unset
+void hc_profile_summary();
 
 // MoE routing: logits [T][NEXP] -> softmax, top-10, weights renormalized; jobs for the gate/up launch (rows = tokens,
 // outputs = pairs t*TOPK+k) and for the down launch (rows = outputs = pairs), counts in njobs[0..1]
@@ -300,7 +305,7 @@ struct CpuMoeBox {
     alignas(16) float y_out[MAXT * TOPK * N];
 };
 
-void router_route(const float* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
+void router_route(const float* W, const uint16_t* Wbf, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
                   int sh_rows = 0, const void* sh_y = nullptr, float* sh_out = nullptr, CpuMoeBox* d_cpu_box = nullptr);
 void cpu_moe_merge(CpuMoeBox* d_cpu_box, float* part, void* st);
@@ -356,6 +361,7 @@ struct Ring {
     void* pk = nullptr;
     void* peer_pk[NCARD] = {};
     bool peer = false;
+    bool bfly = false;   // FNX_BFLY: the two-hop butterfly sum over the fast 4-cycle (needs pk and the partner peer edges)
     unsigned* err;       // bit 1: a peer's value never came; bit 2: a NaN or inf (on the fp16 ring: a value past its
                          // range); bit 4: an hc read's grid barrier timed out; bit 16: a NaN or inf among the head's
                          // logits (the window's argmax)

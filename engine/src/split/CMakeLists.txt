@@ -175,6 +175,14 @@ if(_fnx_hip)
   set_target_properties(${_t} PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
 endif()
 
+# the static build's equivalence dump (src/static_params.hpp): prints every launch/iron/model parameter twice, the
+# value the old env/args parsing resolves and the compile-time literal, exit 1 on any mismatch. Host-only: no CUDA,
+# no GPU, no model. data/params_before.txt and data/params_after.txt of the prod env+args must diff empty.
+add_executable(split_static_params_check ${_sp}/tools/static_params_check.cpp)
+target_include_directories(split_static_params_check PRIVATE ${_sp}/src ${_sp}/tools)
+target_compile_features(split_static_params_check PRIVATE cxx_std_17)
+set_target_properties(split_static_params_check PROPERTIES CUDA_ARCHITECTURES OFF)
+
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser): plain C++, no GPU
 if(STRATA_BUILD_TESTS)
   list(GET STRATA_SPLIT_CARDS 0 _n0)

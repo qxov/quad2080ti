@@ -536,7 +536,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // nothing about where the MTP chain's positions pay.
         {
             const int acc = n - 1, family = mtp_round ? 0 : 1;
-            for (int j = 0; j < (int) drafts.size() && j < GenStats::DEP_MAX; ++j) {
+            for (int j = 0; j < (int) drafts.size() && j < GenStats::DEP_MAX; ++j)
+                ++st.dep_offered[family][j];
+            for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
                 ++st.dep_reached[family][j];
                 if (j < acc) ++st.dep_stood[family][j];
             }

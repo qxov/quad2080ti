@@ -1004,22 +1004,23 @@ struct Server {
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
         fnx::hc_profile_summary();
-        // where the drafts stop paying: for each position within a round, the share of the rounds that reached it whose
-        // draft at that position stood, with the reached count as its weight, split by drafter family (mtp: the MTP or
-        // dflash2 chain; lookup: the n-gram drafts). Read beside the round cost: one standing draft is worth a token,
-        // one more draft is one more verify row.
-        auto dep_row = [](const long* reached, const long* stood) {
+        // where the drafts stop paying: per position within a round, "accept at depth / rounds that got that far /
+        // rounds that offered a draft that deep", by drafter family (mtp: the MTP or dflash2 chain; lookup: the n-gram
+        // drafts). The first number over the third is what a row at that depth returns per row paid, which is exactly
+        // what a ceiling is decided against: one standing draft is a token, one more draft is one more verify row.
+        auto dep_row = [](const long* reached, const long* stood, const long* offered) {
             std::string out;
-            char num[32];
+            char num[48];
             for (int j = 0; j < fnx::GenStats::DEP_MAX; ++j) {
-                if (!reached[j]) continue;
-                std::snprintf(num, sizeof num, " %d:%.2f/%ld", j + 1, (double) stood[j] / (double) reached[j], reached[j]);
+                if (!offered[j]) continue;
+                std::snprintf(num, sizeof num, " %d:%.2f/%ld/%ld", j + 1,
+                              reached[j] ? (double) stood[j] / (double) reached[j] : 0.0, reached[j], offered[j]);
                 out += num;
             }
             return out.empty() ? std::string(" -") : out;
         };
-        const std::string dep_mtp = dep_row(st.dep_reached[0], st.dep_stood[0]),
-                        dep_lk = dep_row(st.dep_reached[1], st.dep_stood[1]);
+        const std::string dep_mtp = dep_row(st.dep_reached[0], st.dep_stood[0], st.dep_offered[0]),
+                        dep_lk = dep_row(st.dep_reached[1], st.dep_stood[1], st.dep_offered[1]);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
                              "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round), depth mtp%s | lookup%s\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,

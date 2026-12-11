@@ -37,7 +37,7 @@ constexpr int ARENA = 0;                         // FNX_ARENA: the K/V pool does
 constexpr const char* EXPERT_RAM_GIB = "off";    // FNX_EXPERT_RAM_GIB: every routed expert lives in VRAM (model.cpp)
 constexpr double VRAM_RESERVE_GIB = 6.0;         // FNX_VRAM_RESERVE_GIB: what the expert auto-cap keeps free per card (model.cpp)
 constexpr int PF_GDN_CHUNK = 0;                  // FNX_PF_GDN_CHUNK: the chunked GDN prompt scan is off (kgdn.cu)
-constexpr int SPEC_DRAFTS = 2;                   // FNX_SPEC_DRAFTS: drafts per verify window (session.cpp, engine_common.cu)
+constexpr int SPEC_DRAFTS = 6;                   // FNX_SPEC_DRAFTS: drafts per verify window (session.cpp, engine_common.cu)
 constexpr int PF_ROWS = 4096;                    // FNX_PF_ROWS: prompt-path ring chunk in rows (engine.cu; was free-VRAM auto-picked)
 constexpr int CPU_THREADS = 12;                  // FNX_CPU_THREADS: the CPU MoE lane's threads (engine.cu)
 constexpr int CPU_MOE = 0;                       // FNX_CPU_MOE: no CPU MoE lane (engine.cu, session.cpp)
@@ -48,7 +48,7 @@ constexpr int BATCH_FIXED = 2;                   // FNX_BATCH_FIXED: every lane 
 constexpr int RR_BF16 = 1;                       // FNX_RR_BF16: the router reads bf16 rows (kmoe.cu)
 constexpr int HC640 = 1;                         // FNX_HC640: the hc read's 640-column, 64-share shape (khc.cu)
 constexpr int HC_SPLIT = 1;                      // FNX_HC_SPLIT: the hc read as two launches for T<=8 (khc.cu)
-constexpr int LOOKUP_W = 4;                      // FNX_LOOKUP_W: a window's drafts come from its 4th filtered match (lookup.cpp)
+constexpr int LOOKUP_W = 0;                      // FNX_LOOKUP_W: the scan walks the whole context and keeps the longest match (lookup.hpp:1-16)
 constexpr int HC_PROFILE = 1;                    // FNX_HC_PROFILE: k_hc's per-block phase stamps (khc.cu)
 constexpr int BATCH_STATS = 1;                   // FNX_BATCH_STATS: the window/capture stats block (engine_common.cu)
 constexpr int KV8 = 1;                           // FNX_KV8: K/V stored int8 (kattn.cu; sfnx --kv int8 sets it)
@@ -169,7 +169,7 @@ inline const EnvPin* env_pins(int& count) {
         STAT_PIN_S("FNX_EXPERT_RAM_GIB", "off"),
         STAT_PIN_D("FNX_VRAM_RESERVE_GIB", VRAM_RESERVE_GIB, "6"),
         STAT_PIN_S("FNX_PF_GDN_CHUNK", "0"),
-        STAT_PIN_I("FNX_SPEC_DRAFTS", SPEC_DRAFTS, "2"),
+        STAT_PIN_I("FNX_SPEC_DRAFTS", SPEC_DRAFTS, "6"),
         STAT_PIN_I("FNX_PF_ROWS", PF_ROWS, "4096"),
         STAT_PIN_I("FNX_CPU_THREADS", CPU_THREADS, "12"),
         STAT_PIN_I("FNX_CPU_MOE", CPU_MOE, "0"),
@@ -180,7 +180,7 @@ inline const EnvPin* env_pins(int& count) {
         STAT_PIN_I("FNX_RR_BF16", RR_BF16, "1"),
         STAT_PIN_I("FNX_HC640", HC640, "1"),
         STAT_PIN_I("FNX_HC_SPLIT", HC_SPLIT, "1"),
-        STAT_PIN_I("FNX_LOOKUP_W", LOOKUP_W, "4"),
+        STAT_PIN_I("FNX_LOOKUP_W", LOOKUP_W, "0"),
         STAT_PIN_S("FNX_HC_PROFILE", "1"),
         STAT_PIN_S("FNX_BATCH_STATS", "1"),
         STAT_PIN_S("FNX_KV8", "1"),

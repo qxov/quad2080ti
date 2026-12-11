@@ -411,10 +411,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // The MTP chain's length follows acceptance: per chain position, how often a draft that got there stood (decayed,
     // so it follows the text), and each round the length 1..K with the most tokens expected per ms. A round costs about
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
-    // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K. Static
-    // (src/static_params.hpp): FNX_DRAFT_ADAPT=0, FNX_SPEC_DRAFTS=2, FNX_CPU_MOE=0 on this launch config.
-    const bool adapt = stat::DRAFT_ADAPT != 0;
-    const int max_k = stat::SPEC_DRAFTS > 0 ? std::min(K_, stat::SPEC_DRAFTS) : K_;
+    // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K. Sweep build
+    // (split-sweep): FNX_DRAFT_ADAPT and FNX_SPEC_DRAFTS are read at run time, see src/static_params.hpp's SWEEP note.
+    const bool adapt = stat::drafter().draft_adapt != 0;
+    const int max_k = stat::drafter().spec_drafts > 0 ? std::min(K_, stat::drafter().spec_drafts) : K_;
     const double DRAFT_ROW_MS = (stat::CPU_MOE != 0) ? 4.5 : 1.3;
     constexpr double ROUND_MS = 11.2, DRAFT_CALL_MS = 0.65, DECAY = 0.90;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.5);
@@ -465,7 +465,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // drafts that would run past the context are cut; a window must fit at least its first row
         const int room = e_.max_ctx() - e_.pos() - 1;
         if (room < 0) break;
-        const int max_spec = stat::SPEC_DRAFTS;
+        const int max_spec = stat::drafter().spec_drafts;   // sweep build: FNX_SPEC_DRAFTS at run time
         if ((int) drafts.size() > max_spec) drafts.resize((size_t) max_spec), qs.resize((size_t) max_spec);
         if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
         std::vector<int> rows{x};

@@ -10,8 +10,8 @@
 namespace fnx {
 
 int lookup_w() {
-    return stat::LOOKUP_W;   // static (src/static_params.hpp): the launch config runs with FNX_LOOKUP_W=4;
-                             // what used to be one getenv and a parse every round is now a literal
+    return stat::drafter().lookup_w;   // sweep build: FNX_LOOKUP_W at run time (read once, then a static), where
+                                       // production compiles it as a literal
 }
 
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, int w) {
@@ -34,7 +34,7 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, int 
             if (w == 1) break;   // the standing rule stops at the first LOOKUP_N-gram, even when d1 refuses it
         }
     if (best_m > 0) {
-        const int k = std::min(lk, std::max(LOOKUP_MIN, best_m));
+        const int k = std::min(lk, std::max(stat::drafter().lookup_min, best_m));   // sweep build: FNX_LOOKUP_MIN at run time
         r.assign(ctx.begin() + best_s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), best_s + LOOKUP_N + k));
     }
     // an image cell is never a draft (nor anything after it)

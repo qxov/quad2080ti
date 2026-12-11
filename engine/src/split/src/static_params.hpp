@@ -30,6 +30,35 @@ namespace fnx {
 namespace stat {
 
 // ---------------------------------------------------------------------------
+// SWEEP BUILD ONLY (branch split-sweep): the drafter's knobs are run time.
+//
+// Why: every A/B of the drafters otherwise costs a 30-minute build, and a sweep over a small integer range is
+// the cheapest way to find where the draft depth stops paying. The mechanism row ("drafts offered a round") and
+// the cost row (ms a round per generated token) both move with these four numbers and with --spec, and each is
+// read best against the same traffic: one restart (about a minute) per value instead of one build.
+//
+// What this removes: FNX_SPEC_DRAFTS, FNX_DRAFT_ADAPT and FNX_LOOKUP_W are out of the env_pins() table, and
+// --spec / --lookup / --draft are no longer compared to literals in sfnx.cpp (they are range-checked instead).
+// Everything else stays pinned exactly as in production: the iron (cards, arch, NUMA), the model shape, the
+// prompt-path sizes, the conversation cache, KV int8, CUDA_VISIBLE_DEVICES. So the drift gate still protects the
+// thing that must not change silently; only the drafters are open, and the values are printed before any GPU
+// work so a log always says which drafter it measured.
+//
+// The ranges come from the window's shape, not from taste: model.hpp MAXT = 16 rows a window, one of which is
+// the verified row, so at most 15 drafts (session.cpp and batch.cpp check K + 1 <= MAXT again).
+// ---------------------------------------------------------------------------
+constexpr int DRAFT_K_MAX = 15;
+
+inline int rt_knob(const char* name, int dflt, int lo, int hi) {
+    const long long x = env_int(name, dflt);   // a non-integer value is an error naming the variable
+    if (x < lo || x > hi)
+        throw std::runtime_error(std::string(name) + "=" + std::to_string(x) + ": this build takes " +
+                                 std::to_string(lo) + ".." + std::to_string(hi) +
+                                 " (a window has MAXT=16 rows: one verified row and at most 15 drafts)");
+    return (int) x;
+}
+
+// ---------------------------------------------------------------------------
 // Launch parameters: the env block of strata-iq3_s-tp4.clean.json
 // ---------------------------------------------------------------------------
 constexpr int MAX_CTX = 262144;                  // FNX_MAX_CTX: the Engine's context ceiling (engine.cu)
@@ -37,13 +66,13 @@ constexpr int ARENA = 0;                         // FNX_ARENA: the K/V pool does
 constexpr const char* EXPERT_RAM_GIB = "off";    // FNX_EXPERT_RAM_GIB: every routed expert lives in VRAM (model.cpp)
 constexpr double VRAM_RESERVE_GIB = 6.0;         // FNX_VRAM_RESERVE_GIB: what the expert auto-cap keeps free per card (model.cpp)
 constexpr int PF_GDN_CHUNK = 0;                  // FNX_PF_GDN_CHUNK: the chunked GDN prompt scan is off (kgdn.cu)
-constexpr int SPEC_DRAFTS = 6;                   // FNX_SPEC_DRAFTS: drafts per verify window (session.cpp, engine_common.cu)
+constexpr int SPEC_DRAFTS = 6;                   // FNX_SPEC_DRAFTS: drafts per verify window (session.cpp, engine_common.cu). Sweep: run-time, 1..15.
 constexpr int PF_ROWS = 4096;                    // FNX_PF_ROWS: prompt-path ring chunk in rows (engine.cu; was free-VRAM auto-picked)
 constexpr int CPU_THREADS = 12;                  // FNX_CPU_THREADS: the CPU MoE lane's threads (engine.cu)
 constexpr int CPU_MOE = 0;                       // FNX_CPU_MOE: no CPU MoE lane (engine.cu, session.cpp)
 constexpr int PF_PASS = 4;                       // FNX_PF_PASS: chunks to a prompt pass (prefill.cu)
 constexpr int PF_ATT_PIECES = 8;                 // FNX_PF_ATT_PIECES: the prompt attention's exchange pieces (prefill.cu)
-constexpr int DRAFT_ADAPT = 0;                   // FNX_DRAFT_ADAPT: the MTP chain length stays at K (session.cpp)
+constexpr int DRAFT_ADAPT = 0;                   // FNX_DRAFT_ADAPT: the MTP chain length stays at K (session.cpp). Sweep: run-time, 0..1.
 constexpr int BATCH_FIXED = 2;                   // FNX_BATCH_FIXED: every lane gets min(2, offered) drafts (batch.cpp)
 constexpr int RR_BF16 = 1;                       // FNX_RR_BF16: the router reads bf16 rows (kmoe.cu)
 constexpr int HC640 = 1;                         // FNX_HC640: the hc read's 640-column, 64-share shape (khc.cu)
@@ -54,6 +83,26 @@ constexpr int BATCH_STATS = 1;                   // FNX_BATCH_STATS: the window/
 constexpr int KV8 = 1;                           // FNX_KV8: K/V stored int8 (kattn.cu; sfnx --kv int8 sets it)
 constexpr int PEER = 1;                          // FNX_PEER: the P2P probe runs at start (engine.cu)
 constexpr int PEER_PARTS = 0;                    // FNX_PEER_PARTS: pushed mailboxes off: the mesh is a ring, not whole (engine.cu)
+
+// The run-time drafter (see the SWEEP note at the top of this header): the literals above stay as the defaults this
+// build was configured with, and FNX_* overrides them within the window's shape. Nothing else is overridable.
+struct Drafter {
+    int spec_drafts;   // the window's truncation cap on drafts of every kind (session.cpp:468)
+    int lookup_w;      // how many earlier matches the n-gram scan considers (lookup.hpp:1-16); 0 = all of them
+    int lookup_min;    // the fewest n-gram drafts a round offers (lookup.cpp:37)
+    int draft_adapt;   // 1: the MTP chain length follows acceptance instead of always being K (session.cpp:416)
+};
+
+inline const Drafter& drafter() {
+    static const Drafter d{
+        rt_knob("FNX_SPEC_DRAFTS", SPEC_DRAFTS, 1, DRAFT_K_MAX),
+        rt_knob("FNX_LOOKUP_W", LOOKUP_W, 0, 8),
+        rt_knob("FNX_LOOKUP_MIN", 3, 1, DRAFT_K_MAX),
+        rt_knob("FNX_DRAFT_ADAPT", DRAFT_ADAPT, 0, 1),
+    };
+    return d;
+}
+
 // the env sfnx.cpp derives from its --conversation-cache-* arguments; consumed by session.cpp
 constexpr long long CACHE_SLOTS = 32;            // FNX_CACHE_SLOTS  (--conversation-cache-slots)
 constexpr long long PARK_MIN = 2048;             // FNX_PARK_MIN     (--conversation-cache-min-tokens)
@@ -169,18 +218,17 @@ inline const EnvPin* env_pins(int& count) {
         STAT_PIN_S("FNX_EXPERT_RAM_GIB", "off"),
         STAT_PIN_D("FNX_VRAM_RESERVE_GIB", VRAM_RESERVE_GIB, "6"),
         STAT_PIN_S("FNX_PF_GDN_CHUNK", "0"),
-        STAT_PIN_I("FNX_SPEC_DRAFTS", SPEC_DRAFTS, "6"),
+        // FNX_SPEC_DRAFTS, FNX_DRAFT_ADAPT and FNX_LOOKUP_W are deliberately NOT pins in this branch: the drafter
+        // sweep needs them per restart, not per build. Range-checked in stat::drafter() and printed at start.
         STAT_PIN_I("FNX_PF_ROWS", PF_ROWS, "4096"),
         STAT_PIN_I("FNX_CPU_THREADS", CPU_THREADS, "12"),
         STAT_PIN_I("FNX_CPU_MOE", CPU_MOE, "0"),
         STAT_PIN_I("FNX_PF_PASS", PF_PASS, "4"),
         STAT_PIN_I("FNX_PF_ATT_PIECES", PF_ATT_PIECES, "8"),
-        STAT_PIN_I("FNX_DRAFT_ADAPT", DRAFT_ADAPT, "0"),
         STAT_PIN_I("FNX_BATCH_FIXED", BATCH_FIXED, "2"),
         STAT_PIN_I("FNX_RR_BF16", RR_BF16, "1"),
         STAT_PIN_I("FNX_HC640", HC640, "1"),
         STAT_PIN_I("FNX_HC_SPLIT", HC_SPLIT, "1"),
-        STAT_PIN_I("FNX_LOOKUP_W", LOOKUP_W, "0"),
         STAT_PIN_S("FNX_HC_PROFILE", "1"),
         STAT_PIN_S("FNX_BATCH_STATS", "1"),
         STAT_PIN_S("FNX_KV8", "1"),
@@ -240,6 +288,13 @@ inline void enforce_static_config() {
 #endif
     std::fprintf(stderr, "sfnx: static build: %d environment parameters and the command line match src/static_params.hpp; "
                          "their values are compile-time literals\n", npins);
+    // the sweep build's one exception, said out loud: the drafter's four numbers come from the environment now, and
+    // a bad value (non-integer, or outside the window's shape) stopped the start above, before any GPU work.
+    const Drafter& d = drafter();
+    std::fprintf(stderr, "sfnx: SWEEP build, drafter knobs are run-time: FNX_SPEC_DRAFTS=%d (window cap, 1..%d), "
+                         "FNX_LOOKUP_W=%d (0 walks the whole context), FNX_LOOKUP_MIN=%d, FNX_DRAFT_ADAPT=%d; "
+                         "everything else above stays compile-time\n",
+                 d.spec_drafts, DRAFT_K_MAX, d.lookup_w, d.lookup_min, d.draft_adapt);
     std::fflush(stderr);
 }
 

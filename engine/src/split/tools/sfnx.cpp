@@ -113,11 +113,23 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--native") a.gguf = val();
         else if (k == "--mtp") a.mtp_dir = val();
         else if (k == "--draft-vocab") a.draft_vocab = val();
-        else if (k == "--draft") { a.draft = val(); fnx::stat::arg_pin_str("--draft", a.draft, fnx::stat::ARG_DRAFT); }
+        else if (k == "--draft") { a.draft = val(); }   // sweep build: mtp or dflash2 at run time, validated below (the production build pins this)
         else if (k == "--draft-model") a.draft_model = val();
         else if (k == "--max-context") { a.max_ctx = std::stoi(val()); fnx::stat::arg_pin_int("--max-context", a.max_ctx, fnx::stat::ARG_MAX_CONTEXT); a.max_ctx = fnx::stat::ARG_MAX_CONTEXT; }
-        else if (k == "--spec") { a.K = std::stoi(val()); fnx::stat::arg_pin_int("--spec", a.K, fnx::stat::ARG_SPEC_K); a.K = fnx::stat::ARG_SPEC_K; }
-        else if (k == "--lookup") { a.lookup = std::stoi(val()); fnx::stat::arg_pin_int("--lookup", a.lookup, fnx::stat::ARG_LOOKUP); a.lookup = fnx::stat::ARG_LOOKUP; }
+        else if (k == "--spec") {
+            // sweep build: the MTP chain length (and, for dflash2, the most drafts it keeps) is a run-time arm.
+            // K rows fit in a window while K + 1 <= MAXT, which session.cpp and batch.cpp check again; the round
+            // cost grows with K (lab, Q4: K 1/2/3/4 = 12.47 / 14.76 / 16.60 / 18.34 ms a round).
+            a.K = std::stoi(val());
+            if (a.K < 1 || a.K > fnx::stat::DRAFT_K_MAX)
+                throw std::runtime_error("--spec " + std::to_string(a.K) + ": this build takes 1.." + std::to_string(fnx::stat::DRAFT_K_MAX) +
+                                         " (a window has MAXT=16 rows: one verified row and at most 15 drafts)");
+        }
+        else if (k == "--lookup") {
+            a.lookup = std::stoi(val());
+            if (a.lookup < 0 || a.lookup > fnx::stat::DRAFT_K_MAX)
+                throw std::runtime_error("--lookup " + std::to_string(a.lookup) + ": this build takes 0.." + std::to_string(fnx::stat::DRAFT_K_MAX));
+        }
         else if (k == "--conversation-cache-mib") { a.cache_mib = std::stol(val()); fnx::stat::arg_pin_int("--conversation-cache-mib", a.cache_mib, fnx::stat::ARG_CACHE_MIB); a.cache_mib = (long) fnx::stat::ARG_CACHE_MIB; }
         else if (k == "--batch") { a.batch = std::stoi(val()); fnx::stat::arg_pin_int("--batch", a.batch, fnx::stat::ARG_BATCH); a.batch = fnx::stat::ARG_BATCH; }
         else if (k == "--pack") { val(); ignored_opt(k, "reads the model's own GGUF shards"); }
@@ -228,7 +240,7 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) { a.draft = e; fnx::stat::arg_pin_str("FNX_DRAFT", a.draft, fnx::stat::ARG_DRAFT); }
+    if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;   // sweep build: FNX_DRAFT selects the drafter at run time
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
@@ -236,6 +248,11 @@ Args parse_args(int argc, char** argv) {
         if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+    // the sweep build says out loud, before any GPU work, what the drafter will run as: the production build cannot
+    // say this (its values are literals), so an arm's log has to be read against its config - here the log carries it.
+    std::fprintf(stderr, "sfnx: SWEEP build, drafter: --draft %s, --spec K=%d, --lookup %d (chain drafts and n-gram drafts,"
+                         " both truncated to FNX_SPEC_DRAFTS in the window loop)\n", a.draft.c_str(), a.K, a.lookup);
+    std::fflush(stderr);
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     // static build: every FNX_*/STRATA_* parameter the server passed (and the stand's CUDA_* variables) must match
     // src/static_params.hpp, or this ends the start with a loud CONFIG DRIFT error; the canonical strings are then

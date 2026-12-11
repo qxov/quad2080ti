@@ -365,7 +365,7 @@ void Engine::warm_graphs() {
         commit(1);
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
     }
-    if (mtp_ && stat::SPEC_DRAFTS > 0)
+    if (mtp_ && stat::drafter().spec_drafts > 0)
         for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));

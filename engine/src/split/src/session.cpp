@@ -530,11 +530,21 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 break;
             }
         }
-        if (mtp_round) {   // chain position j was reached if every draft before it stood
-            const int acc = n - 1;
-            for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
-                tried[(size_t) j] = tried[(size_t) j] * DECAY + 1.0;
-                stood[(size_t) j] = stood[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
+        // the depth counters, for every round and by drafter family: position j was reached when every draft before it
+        // stood, and stood when the window kept it too (n rows kept: rows[0] is the verified row, so n - 1 drafts stood).
+        // The chain's own decayed tried/stood pair stays MTP-only: chain_len() reads it, and a lookup round says
+        // nothing about where the MTP chain's positions pay.
+        {
+            const int acc = n - 1, family = mtp_round ? 0 : 1;
+            for (int j = 0; j < (int) drafts.size() && j < GenStats::DEP_MAX; ++j) {
+                ++st.dep_reached[family][j];
+                if (j < acc) ++st.dep_stood[family][j];
+            }
+            if (mtp_round) {   // chain position j was reached if every draft before it stood
+                for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
+                    tried[(size_t) j] = tried[(size_t) j] * DECAY + 1.0;
+                    stood[(size_t) j] = stood[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
+                }
             }
         }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted

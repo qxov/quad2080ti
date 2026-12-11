@@ -1004,11 +1004,27 @@ struct Server {
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
         fnx::hc_profile_summary();
+        // where the drafts stop paying: for each position within a round, the share of the rounds that reached it whose
+        // draft at that position stood, with the reached count as its weight, split by drafter family (mtp: the MTP or
+        // dflash2 chain; lookup: the n-gram drafts). Read beside the round cost: one standing draft is worth a token,
+        // one more draft is one more verify row.
+        auto dep_row = [](const long* reached, const long* stood) {
+            std::string out;
+            char num[32];
+            for (int j = 0; j < fnx::GenStats::DEP_MAX; ++j) {
+                if (!reached[j]) continue;
+                std::snprintf(num, sizeof num, " %d:%.2f/%ld", j + 1, (double) stood[j] / (double) reached[j], reached[j]);
+                out += num;
+            }
+            return out.empty() ? std::string(" -") : out;
+        };
+        const std::string dep_mtp = dep_row(st.dep_reached[0], st.dep_stood[0]),
+                        dep_lk = dep_row(st.dep_reached[1], st.dep_stood[1]);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
-                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
+                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round), depth mtp%s | lookup%s\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
-                     st.decode_ms / std::max(1, st.rounds));
+                     st.decode_ms / std::max(1, st.rounds), dep_mtp.c_str(), dep_lk.c_str());
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }

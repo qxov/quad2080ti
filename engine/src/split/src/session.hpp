@@ -52,6 +52,13 @@ struct GenStats {
     double prompt_ms = 0, decode_ms = 0;
     long drafts_accepted = 0, drafts_offered = 0;
     int rounds = 0, lookup_rounds = 0;
+    // The drafter's depth: for each family (0 = an MTP chain, a dflash2 chain; 1 = an n-gram lookup round) and each
+    // position j within the round, how many rounds reached that position (every earlier draft stood) and how many of
+    // them the draft at j itself stood. drafts.size() is at most DRAFT_K_MAX, so 16 slots are enough. This is the row
+    // that prices a draft: a ceiling or a chain length is worth it while stood / reached times a token is worth one
+    // more verify row, which the mean drafts-offered-a-round cannot say (docs/analysis/drafter_sweep_2026-12-11.md).
+    static constexpr int DEP_FAMILIES = 2, DEP_MAX = 16;
+    long dep_reached[DEP_FAMILIES][DEP_MAX] = {}, dep_stood[DEP_FAMILIES][DEP_MAX] = {};
     // where decode's time goes: the verify windows' wall and GPU time (the slowest card) and their launches; the draft
     // layer's calls, wall and GPU; commits. The rest of decode_ms is the session's own host work
     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;

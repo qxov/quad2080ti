@@ -162,6 +162,13 @@ __global__ void __launch_bounds__(RR_THREADS, T == 1 ? 3 : 0) k_router_route(con
                                     __uint_as_float((u.y & 0xffffu) << 16), __uint_as_float(u.y & 0xffff0000u));
             }
         }
+        // V6 (the rtail2 gate-free win): the trailing token's x, issued now so its latency overlaps the first pair's dot
+        float4 b2[NC];
+        if (T > 2) {
+            const float4* x4b = reinterpret_cast<const float4*>(x + (size_t) (T - 1) * N) + half * NC * 32;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) b2[i] = x4b[i * 32 + lane];
+        }
         // unrolled over the tokens: each pair's x loads and sums run beside the others' (rolled, the pairs waited on
         // each other: one wave of blocks, so latency set the time). Each logit's summation order is unchanged
 #pragma unroll
@@ -172,7 +179,7 @@ __global__ void __launch_bounds__(RR_THREADS, T == 1 ? 3 : 0) k_router_route(con
             float a = 0.f, c = 0.f;
 #pragma unroll
             for (int i = 0; i < NC; ++i) {
-                const float4 b = x4[i * 32 + lane], d = y4[i * 32 + lane];
+                const float4 b = (T > 2 && !two) ? b2[i] : x4[i * 32 + lane], d = y4[i * 32 + lane];
                 a += wv[i].x * b.x + wv[i].y * b.y + wv[i].z * b.z + wv[i].w * b.w;
                 c += wv[i].x * d.x + wv[i].y * d.y + wv[i].z * d.z + wv[i].w * d.w;
             }

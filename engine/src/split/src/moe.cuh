@@ -6,6 +6,11 @@
 // sum happens in the ring.
 namespace {
 
+// The IQ3_S decode reads the 512-entry codebook through the shared-memory table staged in k_moe_gu_sd
+// (one parallel-bank read per lookup instead of a divergent constant load: 32 LDC replays). The table is
+// filled from the device-const iq3s_grid_dev; that include is the source of the 512 values.
+#include "iq_tables_dev.cuh"
+
 // The router and the routing in one launch. logits rows of NEXP + 1: the router's, then the shared expert's gate,
 // a warp per row. The last block to finish selects each token's top 10 by logit (softmax is monotonic; ties: the lower
 // index), a warp per token, the weights the selected softmax renormalized (exp(l - l_max) over the ten), and builds
@@ -124,7 +129,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     if (lane == 0) list[0] = k;
 }
 template <int T, bool BF>
-__global__ void __launch_bounds__(RR_THREADS) k_router_route(const void* __restrict__ Wv, const float* __restrict__ x,
+__global__ void __launch_bounds__(RR_THREADS, T == 1 ? 3 : 0) k_router_route(const void* __restrict__ Wv, const float* __restrict__ x,
                                                              float* __restrict__ logits, int* __restrict__ topi,
                                                              float* __restrict__ topw, Job* __restrict__ gu, Job* __restrict__ dn,
                                                              int* __restrict__ njobs, unsigned* __restrict__ counter,
@@ -338,7 +343,7 @@ constexpr int MD_ROWS = 8;
 // block once and runs the window's rows against it; FNX_MD=0 calls the single-row dot n times. The two agree in bits.
 template <GgmlType type, int G, int TT>
 __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y, const int* ys,
-                                         int y_stride, float* tmp) {
+                                         int y_stride, float* tmp, const uint32_t* smtab = nullptr) {
     constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
     constexpr int per_block = qi / vdr;
     static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
@@ -350,7 +355,7 @@ __device__ __forceinline__ void job_rows(const char* wr, bool live, int ncols, i
             const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
 #if FNX_MD
             if constexpr (multi_of<type> && TT >= FNX_MD_MIN) {
-                vdots<type, TT>(wr, [&](int j) { return y + (size_t) ys[j] * y_stride + kby; }, kbx, kqs, n, tmp);
+                vdots<type, TT>(wr, [&](int j) { return y + (size_t) ys[j] * y_stride + kby; }, kbx, kqs, n, tmp, smtab);
             } else
 #endif
             {
@@ -382,7 +387,7 @@ __device__ __forceinline__ void stage_act(const block_q8_1* y, const int* ys, in
 // Same values, same term order -> bit-identical to job_rows.
 template <GgmlType type, int G, int TT>
 __device__ __forceinline__ void job_rows_sm(const char* wr, bool live, int ncols, int n, const block_q8_1* s_act,
-                                            int y_stride, float* tmp) {
+                                            int y_stride, float* tmp, const uint32_t* smtab = nullptr) {
     constexpr int qk = qtraits<type>::qk, qi = qtraits<type>::qi, vdr = vdr_of<type>();
     constexpr int per_block = qi / vdr;
     static_assert(G >= per_block && G % per_block == 0, "G must cover a block");
@@ -394,7 +399,7 @@ __device__ __forceinline__ void job_rows_sm(const char* wr, bool live, int ncols
             const int kby = kbx * (qk / QK8_1), kqs = vdr * (gl % per_block);
 #if FNX_MD
             if constexpr (multi_of<type> && TT >= FNX_MD_MIN) {
-                vdots<type, TT>(wr, [&](int j) { return s_act + (size_t) j * y_stride + kby; }, kbx, kqs, n, tmp);
+                vdots<type, TT>(wr, [&](int j) { return s_act + (size_t) j * y_stride + kby; }, kbx, kqs, n, tmp, smtab);
             } else
 #endif
             {
@@ -410,13 +415,14 @@ __device__ __forceinline__ void job_rows_sm(const char* wr, bool live, int ncols
 // check: a zero-size extern __shared__ pointer is non-null, so it cannot signal "no dynamic shared memory".)
 template <GgmlType type, int G, int TT, int TH>
 __device__ __forceinline__ void job_rows_act(const char* wr, bool live, int ncols, int n, const block_q8_1* y,
-                                             const int* ys, int y_stride, block_q8_1* s_act, float* tmp, int use_smem) {
+                                             const int* ys, int y_stride, block_q8_1* s_act, float* tmp, int use_smem,
+                                             const uint32_t* smtab = nullptr) {
     if (use_smem) {
         stage_act<TH>(y, ys, n < TT ? n : TT, y_stride, s_act);   // the block allocated TT rows: nothing past that
         __syncthreads();
-        job_rows_sm<type, G, TT>(wr, live, ncols, n, s_act, y_stride, tmp);
+        job_rows_sm<type, G, TT>(wr, live, ncols, n, s_act, y_stride, tmp, smtab);
     } else
-        job_rows<type, G, TT>(wr, live, ncols, n, y, ys, y_stride, tmp);
+        job_rows<type, G, TT>(wr, live, ncols, n, y, ys, y_stride, tmp, smtab);
 }
 
 // TT: the most rows a job has in this launch (the window's T): the loop unrolls that far, not to MAXT
@@ -667,6 +673,10 @@ void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njo
 // static arrays, which grow with the window too: the fused gate|up (k_moe_gu_sd) carries dense.cuh's shexp_down_blocks
 // arrays, tq[TT * SH_MAXF] and td[TT * SH_MAXF / 32], so its static shared memory is sizeof(Job) + pad + 288 * TT
 // (measured with cudaFuncGetAttributes: 432 B at TT=1, 1584 B at TT=5, 4752 B at TT=16) against 144 B for k_moe_gu.
+// The IQ3_S instances of k_moe_gu_sd additionally carry the P7 codebook (smtab, 512 x uint32 = 2048 B), so their
+// static is 2192 + 288*TT (6800 B at TT=16): ptxas keeps smtab only where the dots read it, i.e. TA == T_IQ3_S,
+// and the fused budget below reserves it for exactly those instances (2026-12-12: without the reservation the
+// largest fused window overran the 49152 B block window and cudaLaunchKernel failed with cudaErrorInvalidValue).
 // Asking for the staging plus more than the window leaves is what makes cudaLaunchKernel fail with
 // cudaErrorInvalidValue ("invalid argument"), and the engine reads that at its next ck_launch (moe_mma.cu, which is a
 // plain cudaGetLastError) and blames it on the kernel launched there. 0: the kernel reads the activation globally.
@@ -680,7 +690,8 @@ inline size_t gu_smem_limit(int T, bool fused) {
         if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlock, dev);
         return (size_t) b;
     }();
-    const size_t st = sizeof(Job) + 16 + (fused ? (size_t) T * (SH_MAXF + sizeof(float) * (SH_MAXF / 32)) : 0);
+    const size_t st = sizeof(Job) + 16
+        + (fused ? (size_t) T * (SH_MAXF + sizeof(float) * (SH_MAXF / 32)) + (TA == T_IQ3_S ? 2048 : 0) : 0);
     return blk > st ? blk - st : 0;
 }
 
@@ -732,7 +743,10 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
     const int r = live ? row : 0;
     float tmp[TT] = {};
     extern __shared__ block_q8_1 s_act[];
-    job_rows_act<TA, G, TT, Q8S_THREADS>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, s_act, tmp, use_smem);
+    __shared__ uint32_t smtab[512];
+    for (int t = threadIdx.x; t < 512; t += Q8S_THREADS) smtab[t] = iq3s_grid_dev[t];
+    __syncthreads();
+    job_rows_act<TA, G, TT, Q8S_THREADS>(moe_expert(w, jb.w) + (size_t) r * w.row_a, live, w.ncols, jb.n, y, jb.y, w.ncols / 32, s_act, tmp, use_smem, smtab);
     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
 }
 

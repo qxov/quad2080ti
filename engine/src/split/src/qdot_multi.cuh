@@ -29,7 +29,7 @@ struct mq2s {
     float wh;
     int i2;                 // iqs / 2: the q8_1 block this lane owns
 
-    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs) {
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint32_t* smtab = nullptr) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
 
         const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
@@ -92,7 +92,7 @@ struct mq3xxs {
     float wh;
     int i2;
 
-    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs) {
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint32_t* smtab = nullptr) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
 
         const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
@@ -145,7 +145,7 @@ struct mq3s {
     float wh;
     int i2;
 
-    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs) {
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint32_t* smtab = nullptr) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
 
         const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
@@ -162,9 +162,9 @@ struct mq3s {
 
 #pragma unroll
         for (int l0 = 0, i = 0; l0 < 8; l0 += 2, ++i) {
-            const int2 grid_pos = make_int2(
-                iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+            const uint32_t* tab = smtab ? smtab : iq3s_grid;
+            const int2 grid_pos = make_int2(tab[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                            tab[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
@@ -202,7 +202,7 @@ struct mq4nl {
     float wh;
     int iqs;
 
-    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs_) {
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs_, const uint32_t* smtab = nullptr) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
 
         wh = __half2float(bq4->d);
@@ -254,13 +254,14 @@ template <> struct multi_for<T_IQ4_NL> { using holder = mq4nl; };
 // n rows of activations against one weight block: tmp[0..n) accumulates exactly as TT calls to vdot would, rows(j)
 // being the j-th row's q8_1 block base.
 template <GgmlType type, int TT, class Rows>
-__device__ __forceinline__ void vdots(const void* v, Rows rows, int kbx, int iqs, int n, float* tmp) {
+__device__ __forceinline__ void vdots(const void* v, Rows rows, int kbx, int iqs, int n, float* tmp,
+                                   const uint32_t* smtab = nullptr) {
     if constexpr (multi_of<type>) {
         constexpr int MC = TT > 8 ? 8 : TT;   // MC > 8 only past the rows decode runs at; re-decode to keep registers
 #pragma unroll
         for (int j0 = 0; j0 < TT; j0 += MC) {
             typename multi_for<type>::holder m;
-            m.load(v, kbx, iqs);
+            m.load(v, kbx, iqs, smtab);
             m.template add<MC, Rows>(rows, j0, n, tmp);
         }
     } else {

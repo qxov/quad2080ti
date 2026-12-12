@@ -93,6 +93,12 @@ __global__ void k_bf16_f32(const uint16_t* __restrict__ x, size_t n, float* __re
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         y[e] = __uint_as_float((unsigned) x[e] << 16);
 }
+// bf16 rows to f16 for the tensor-core router product: exact, bf16's 7-bit mantissa fits f16's 10 (through f32,
+// the same << 16 unpack k_bf16_f32 uses)
+__global__ void k_bf16_f16(const uint16_t* __restrict__ x, size_t n, __half* __restrict__ y) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
+        y[e] = __float2half(__uint_as_float((unsigned) x[e] << 16));
+}
 
 // ---------------------------------------------------------------- hyper-connection read, batched
 // row t: R' = R + bo * 2 sigmoid(inj / HC) per stream (written back), rs[t][c] = 1 / sqrt(mean R'^2 + eps), and
@@ -328,6 +334,7 @@ struct Engine::Pf {
     __half* xh;                       // f16 activations, up to a chunk's rows of D
     float *R, *xf, *rs, *lo32, *up32, *mixed, *bo_a, *bo_f, *inj_a, *inj_f;
     __half* lo16;
+    __half* routh;                    // the router's rows as f16 [NEXP + 1][N] (FNX_PF_ROUTER_F16)
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
@@ -940,6 +947,8 @@ void Engine::prefill_alloc() {
         p->widx = from_big((size_t) qsa_rows() * N);
         p->wh = palloc<__half>(PF_WH);
         p->xh = palloc<__half>((size_t) pf_c_ * D);
+        if (env_flag("FNX_PF_ROUTER_F16"))
+            p->routh = palloc<__half>((size_t) (NEXP + 1) * N);
         p->R = palloc<float>((size_t) pf_c_ * D);
         p->rs = palloc<float>((size_t) pf_c_ * HC);
         p->lo32 = palloc<float>((size_t) pf_c_ * LR);
@@ -1732,7 +1741,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
-                pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                if (p.routh) {   // FNX_PF_ROUTER_F16: the router on the tensor cores (f16 x f16, fp32 accumulate)
+                    if (L.router_bf)
+                        k_bf16_f16<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router_bf, (size_t) (NEXP + 1) * N, p.routh);
+                    else
+                        k_f32_f16<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router, (size_t) (NEXP + 1) * N, p.routh);
+                    pf_gemm(p, p.routh, NEXP + 1, N, p.xh, C, p.logits, NEXP + 1, s);
+                } else
+                    pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);

@@ -222,6 +222,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             std::fprintf(stderr, "fnx: CUDA NVLink P2P enabled (mesh=%s, peer_parts=%d, nccl_on=%d, pf_peer=%d)%s%c",
                          fullmesh_ ? "full" : "ring", peer_parts, (int) rccl_on_, (int) pf_peer_,
                          fullmesh_ ? "" : ": the window sums and the attention merge run as rings through the NVLink pairs", 10);
+            // FNX_PF_PEER=1 (explicit; default 0 keeps the host round-trip byte-identical): the prompt ring's data path on the ring
+            // edges' device P2P. This stand's mesh is a ring, so pf_peer_ above is false; the edge-only policy needs every ring edge
+            // proven a peer by the probe (both directions, as ring_ok above), one fallback to the host path for a broken edge.
+            for (int i = 0; i < NCARD; ++i)
+                pf_ring_peer_[i] = edge[i][(i + 1) % NCARD] && edge[(i + 1) % NCARD][i];
+            pf_ring_dev_ = env_int("FNX_PF_PEER", 0) != 0;
+            for (int i = 0; i < NCARD; ++i)
+                if (!pf_ring_peer_[i]) pf_ring_dev_ = false;
+            if (pf_ring_dev_)
+                std::fprintf(stderr, "fnx: FNX_PF_PEER=1: the prompt ring's data path runs on the four ring edges' device P2P (CE D2D sends and gathers, P2P-store forwards)%c", 10);
+            else if (env_int("FNX_PF_PEER", 0) != 0)
+                std::fprintf(stderr, "fnx: FNX_PF_PEER=1 but a ring edge is not a peer: the prompt ring stays on the host exchange%c", 10);
         } else {
             std::fprintf(stderr, "fnx: CUDA P2P unavailable, falling back to host exchange%c", 10);
         }

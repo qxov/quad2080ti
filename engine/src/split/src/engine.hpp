@@ -386,6 +386,12 @@ private:
     // FNX_PF_PEER (AMD, needs the peer push): the prompt chunk sums' receive slots, gather rows and flags live in the receiving card's fine-grained device memory, the
     // sending card's kernels store into it directly (no hop through host memory); the sums are the same arithmetic as the host exchange's
     bool pf_peer_ = false;
+    // FNX_PF_PEER=1, the ring-edge mode (NVIDIA, a stand whose mesh is a ring and not whole): the prompt ring's data path over the four ring edges'
+    // device P2P (the receive slots and gather rows in device memory, the sends and the finished parts' gathers as CE D2D, the forwards as P2P
+    // stores) instead of the D2H/H2D host round-trip. Per edge, proven peer by the start probe; all four required, else the host path stays
+    // byte-identical. Independent of pf_peer_ (the full-mesh policy) and gated by an explicit FNX_PF_PEER=1 (default 0: the host path).
+    bool pf_ring_peer_[4] = {};
+    bool pf_ring_dev_ = false;
     // the prompt path's rows per chunk (FNX_PF_ROWS, a multiple of MAXT up to 8192, default 4096: prompts over 1k tokens
     // read ~20% faster than at 1024 for ~1.1 GiB more a card; Q4 at 262k makes room with FNX_EXPERT_RAM_GIB) and its jobs
     int pf_c_ = 4096, pf_jobs_ = 0;

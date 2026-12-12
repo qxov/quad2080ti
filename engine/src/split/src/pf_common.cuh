@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -132,9 +133,7 @@ static __global__ void k_pfr_add(const __half2* __restrict__ in, const float2* _
 // one thread: card 0's copy waits for a flag only card 1's (not yet enqueued) work sets, so the first read stalled. A kernel does not block.
 static __global__ void k_pfr_copy(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n16, int sysfence = 0) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n16; e += (size_t) gridDim.x * blockDim.x) dst[e] = src[e];
-#if FNX_HIP
-    if (sysfence) __threadfence_system();   // (the destination is the next card's host memory)
-#endif
+    if (sysfence) __threadfence_system();   // the P2P stores into the next card's device memory must be system-visible before the flag says so
 }
 // the direct gather's finishing add: f16(in + x) stored into every card's gathered rows (up to NCARD destinations, all host memory)
 struct PfGatherDst {
@@ -274,6 +273,13 @@ static __global__ void k_pfr_out_chk(const __half2* __restrict__ ag, float2* __r
 template <typename Ring>
 inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, bool own_out = false) {
     if (r.plan.empty() || r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
+    if (r.p2p) {   // one line of proof the ring-edge P2P path is live (FNX_PF_PEER=1): from here on the sends/gathers are CE D2D and the forwards P2P stores
+        static bool s2_said = false;
+        if (!s2_said) {
+            s2_said = true;
+            std::fprintf(stderr, "fnx: S2: the prompt ring runs on device P2P (card %d -> card %d, the ring edge): CE D2D sends and gathers, P2P-store forwards\n", g, (g + 1) % NCARD);
+        }
+    }
     const int set = (int) (seq & 1u), fin_part = (g + 1) % NCARD;   // the part this card finishes (pf_ring_plan)
     __half* const own_ag = r.dma ? r.dag[set] : r.ag[set];             // where this card's gathered rows are (device with DMA, host without)
     auto r0 = [&](int k) { return k * C / NCARD; };
@@ -291,7 +297,10 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
                 k_pfr_copy<<<grid_for((size_t) nrows * N / 8), 256, 0, s>>>((const uint4*) src, (uint4*) dst, (size_t) nrows * N / 8);
             return;
         }
-        ckc(cudaMemcpyAsync(dst, src, (size_t) nrows * N * sizeof(__half), cudaMemcpyDefault, s), "ring copy");   // device -> host buffer
+        if (r.p2p)   // the ring edge is a proven peer: the send buffer to the next card's device slot on the copy engine (no PCIe round-trip)
+            ckc(cudaMemcpyPeerAsync(dst, r.next_dev, src, dev, (size_t) nrows * N * sizeof(__half), s), "ring copy (p2p)");
+        else
+            ckc(cudaMemcpyAsync(dst, src, (size_t) nrows * N * sizeof(__half), cudaMemcpyDefault, s), "ring copy");   // device -> host buffer
     };
     // FNX_PF_DMA_BARRIER=1 (HIP): after a host -> device copy, an event recorded and waited on in the same stream, so no later kernel of the stream starts
     // before the copy engine is done (a copy engine's completion is not otherwise ordered against the compute queue's next kernel on every runtime)
@@ -352,12 +361,18 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             case PfRingOp::PASS:
                 if (rows(o.part) > 0) {
                     const size_t off = (size_t) r0(o.part) * N;
-                    if (o.part == fin_part && r.dma)   // the part finished here: device -> the next card's host gather buffer, by DMA
-                        ckc(cudaMemcpyAsync(r.nag[set] + off, r.dag[set] + off, (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
-                            "ring gather");
-                    else   // a part that arrived (three or more cards), or no DMA: host -> host by a kernel (a host-to-host memcpy would block the thread)
+                    if (o.part == fin_part && r.dma) {   // the part finished here: device -> the next card's gather buffer, by DMA
+                        if (r.p2p)   // ... to its device gather buffer over the ring edge (the CE write is ordered before the flag on this stream)
+                            ckc(cudaMemcpyPeerAsync(r.nag[set] + off, r.next_dev, r.dag[set] + off, dev, (size_t) rows(o.part) * N * sizeof(__half),
+                                                    s), "ring gather (p2p)");
+                        else
+                            ckc(cudaMemcpyAsync(r.nag[set] + off, r.dag[set] + off, (size_t) rows(o.part) * N * sizeof(__half), cudaMemcpyDefault, s),
+                                "ring gather");
+                    }
+                    else   // a part that arrived (three or more cards), or no DMA: by a kernel (a host-to-host memcpy would block the thread);
+                           // in p2p mode the stores land in the next card's device memory and the kernel fences them system-wide before the flag
                         k_pfr_copy<<<grid_for((size_t) rows(o.part) * N / 8), 256, 0, s>>>((const uint4*) (r.ag[set] + off), (uint4*) (r.nag[set] + off),
-                                                                                       (size_t) rows(o.part) * N / 8);
+                                                                                       (size_t) rows(o.part) * N / 8, r.p2p ? 1 : 0);
                 }
                 break;
             case PfRingOp::GADD:

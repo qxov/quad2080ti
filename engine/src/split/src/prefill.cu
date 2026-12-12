@@ -318,6 +318,7 @@ struct Engine::PfRing {
     bool send_kernel = false;  // FNX_PF_SEND=kernel
     bool dma_check = false;  // FNX_PF_DMA_CHECK=1: compare each DMA copy with its host source by a kernel
     bool dma = true;         // receive and gather by DMA into device memory (FNX_PF_DMA=0: kernels read host memory)
+    bool p2p = false;        // FNX_PF_PEER=1 ring-edge mode: in and ag are device memory, the cross-card copies are P2P (next_dev)
     std::vector<PfRingOp> plan;
 };
 
@@ -989,7 +990,7 @@ void Engine::prefill_alloc() {
             r.send = palloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
 #if 1
-                if (pf_peer_) {   // device memory on this card: the previous card's kernels store into it
+                if (pf_peer_ || pf_ring_dev_) {   // device memory on this card: the previous card's kernels store into it (the ring-edge mode's edges are proven peers)
                     for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = ppalloc<__half>(share);
                     r.ag[k] = ppalloc<__half>((size_t) pf_c_ * N);
                 } else
@@ -1184,6 +1185,7 @@ void Engine::prefill_alloc() {
         }
         r.nflags = n.ring_ce.flags;
         r.next_dev = n.dev;
+        r.p2p = pf_ring_dev_;
 #if 1
         if (p.a2a_rows > 0) {
             ckc(cudaSetDevice(p.dev), "set");

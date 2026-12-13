@@ -757,11 +757,21 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_moe_gu_sd(MoeW w, const Job* __
     job_store<G, TT>(tmp, jb.n, live, row, jb.out, out, w.nrows);
 }
 
+// SDQ: q8s blocks one shared expert block of the fused launch takes. The shared expert's down rows are the launch's
+// cheapest work (0.44 MB of a T=1 launch's 3.06 MB) but they arrive as 8 rows of 40 blocks: 320 of its 720, and with 4
+// blocks resident a SM on 68 SMs (272) that is what pushes a T=1 launch into a third, nearly empty wave. One row of
+// blocks looping SDQ q8s blocks each runs the same per-row terms in 480 blocks (1.76 waves): shexp_down_blocks
+// (dense.cuh) already grid-strides over its q8s blocks and every block makes its own swiglu in its own shared memory,
+// so nothing but the launch's shape changes. Measured 12/13 (DEC-GEMV bench, card 3, prod live): 0.8-1.0 us off a T=1
+// gate|up launch launched back to back, 1.8-2.8 us as a single launch, in all three gate|up types and 3.3% at T=16;
+// the shared expert's down output compared bitwise against the prod kernel is identical.
+constexpr int SDQ = 4;
+
 template <GgmlType TA>
 void gu_sd_launch(int T, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, cudaStream_t s, const ShexpDown& sd) {
     if (moe_g<TA>(w.ncols) != 32) throw std::runtime_error("moe gate|up: only 32 lanes a row are compiled (rows of N columns)");
     const int gx = (w.nrows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32), sd_blocks = (sd.rows + Q8S_THREADS / 32 - 1) / (Q8S_THREADS / 32);
-    const int sd_rows = sd.rows ? (sd_blocks + gx - 1) / gx : 0;
+    const int sd_rows = sd.rows ? ((sd_blocks + SDQ - 1) / SDQ + gx - 1) / gx : 0;          // SDQ q8s blocks a block: 8 rows of 40 blocks become 2
     const dim3 grid(gx, njobs_max + sd_rows);
     size_t smem = (size_t) T * (w.ncols / 32) * sizeof(block_q8_1);
     if (smem > gu_smem_limit<TA>(T, true)) smem = 0;      // fused: the swiglu/down arrays ride in the same block

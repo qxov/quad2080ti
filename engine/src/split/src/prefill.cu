@@ -498,8 +498,20 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
-    // in slices of rows that fit the staging buffer (each slice: its rows of out)
-    const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
+    // in slices of rows that fit the staging buffer (each slice: its rows of out). Two matrices need more than one:
+    // wq (12288 rows of 2560) and the PLE key (10240 of 2560), and the buffer's edge (16M halves / 2560 = 6553 rows)
+    // leaves prod's slices ragged, 6528 + 5760 and 6528 + 3712. cublas' slow shapes are the ones whose m is not a
+    // whole 512, so the parts here are whole 512-row groups, balanced between themselves: 6144 + 6144 and 5120 + 5120.
+    // Measured a round at a time (15 rounds, one slice pair per group per round, card 1, the run's 8192^3 ceiling
+    // 100.5 TFLOPS): wq 4000.2 us -> 3635.1 (faster in 15 of 15 rounds, mean -9.6 %), ple_key 3245.7 -> 3024.9 (-6.7 %).
+    // Every output row is still one dot over the same k in the same order, so the products are bit-identical: max|a-b|
+    // is exactly 0 over all 50.3M f32 of wq and all 41.9M of ple_key.
+    const size_t cap = PF_WH / cols;                                   // rows of this matrix the staging buffer holds
+    const size_t big = cap / 512 * 512 ? cap / 512 * 512 : cap;        // whole 512-row groups of them
+    const size_t parts = ((size_t) rows + big - 1) / big;              // slices the matrix needs
+    size_t each = ((size_t) rows + parts - 1) / parts;                 // balanced, then rounded up to a whole 512
+    if (parts > 1) each = std::min(big, (each + 511) / 512 * 512);
+    const int slice = (int) each;
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int nr = std::min(slice, rows - r0);
         k_q8s_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>(w.q + (size_t) r0 * cols, w.d + (size_t) r0 * cols / 32, (size_t) nr * cols, p.wh);

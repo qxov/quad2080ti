@@ -442,18 +442,38 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
+// the select, split over the card's SMs when the caller gave the kernel its scratch: G blocks per row
+// (G * T stays within one block per SM), histograms summed in global memory. FNX_QSA_SELPAR_OFF=1
+// screens the original one-block-per-row path.
+static void qsa_sel(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, const LaneRows& lr,
+                    int T, int card, unsigned* sel_scratch, unsigned* err, cudaStream_t s) {
+    static const bool sel_off = env_flag("FNX_QSA_SELPAR_OFF");
+    static const int sms = [] {
+        int d = 0, n = 0;
+        if (cudaGetDevice(&d) == cudaSuccess) cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d);
+        return n > 0 ? n : 68;
+    }();
+    const int G = (sel_scratch && err && !sel_off) ? std::max(1, std::min(16, sms / T)) : 0;   // G=16 beats 32/64: past that the barrier costs outweigh the split
+    if (G > 1)
+        k_idx_select_par<<<dim3(G, T), QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, lr, sel_scratch, err, G);
+    else
+        k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, lr);
+}
+
+size_t qsa_sel_scratch_words() { return (size_t) MAXT * QSP_SCRATCH; }
+
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
-                int card, void* st) {
+                int card, void* st, unsigned* sel_scratch, unsigned* err) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    qsa_sel(scores, cells, n_cells, max_pools, pos0, LaneRows{}, T, card, sel_scratch, err, s);
     ck_launch("qsa_select");
 }
 
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
-                      const LaneRows& lr, int T, int card, void* st) {
+                      const LaneRows& lr, int T, int card, void* st, unsigned* sel_scratch, unsigned* err) {
     cudaStream_t s = (cudaStream_t) st;
     if (!lr.pos || !lr.pt) throw std::runtime_error("qsa_select_lanes: no lane rows");
     static const bool dense_only = env_flag("FNX_QSA_DENSE");
@@ -464,7 +484,7 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
     }
     const __half* pl = reinterpret_cast<const __half*>(pooled);
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, nullptr, lr);
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, nullptr, card, lr);
+    qsa_sel(scores, cells, n_cells, max_pools, nullptr, lr, T, card, sel_scratch, err, s);
     ck_launch("qsa_select_lanes");
 }
 int qsa_rows() { return QSA_ROWS; }
@@ -498,7 +518,7 @@ void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, 
 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
-         Rope base, int card, void* st) {
+         Rope base, int card, void* st, unsigned* sel_scratch, unsigned* err) {
     cudaStream_t s = (cudaStream_t) st;
     if (wq) qsa_proj(wq, wk, x, y, T, st);
     __half* r = reinterpret_cast<__half*>(ring);
@@ -513,7 +533,7 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
         return;
     }
     k_idx_score<<<dim3((max_pools + 255) / 256, T), 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, LaneRows{});
-    k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
+    qsa_sel(scores, cells, n_cells, max_pools, pos0, LaneRows{}, T, card, sel_scratch, err, s);
     ck_launch("qsa");
 }
 

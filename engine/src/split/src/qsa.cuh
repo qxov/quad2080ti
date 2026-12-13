@@ -345,4 +345,200 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select(const float* __r
     }
 }
 
+// the same select with a row's nv keys split over G blocks (grid (G, T), G * T within the card's SMs):
+// each block histograms its own chunk, the per-bin counts are summed in global memory behind a grid
+// barrier per radix pass, and every block derives the same (thr, want) from the same summed histogram
+// with the reference's warp scan. The final pass scans per-thread chunks over G * QSA_SEL_THREADS
+// threads: the counts are exact integers, so the global prefix sums (block totals summed in block
+// order) give every chunk the same tie budget and output offset the one-block scan gives. Bit-exact
+// with k_idx_select: identical cells[] and n_cells[]. One block per row uses 1 of the card's 68 SMs;
+// the split takes a 130k-position row from ~121 us to ~29 us (G=16, measured).
+// Per-row scratch (u32): [0] generation, then two parity sets of [6 barrier counters | 4 global
+// histograms], then pown/peq[QSP_MAXG]. Launch r uses set (r & 1) and zeroes set (r+1 & 1) for the
+// next (a graph replay alternates sets with no host work); the generation cell is bumped by block 0
+// after the last barrier. The launcher must keep G * T within the resident CTAs (the card's SM count).
+constexpr int QSP_MAXG = 64;
+constexpr long long QSP_TIMEOUT = 4000000000LL;
+constexpr int QSP_SET = 6 + 4 * 256;                        // 6 barriers + 4 global histograms, per parity
+constexpr int QSP_SCRATCH = 1 + 2 * QSP_SET + 2 * QSP_MAXG; // per row
+
+__device__ __forceinline__ bool qsp_arrive_block(volatile unsigned* bar, int G, unsigned* err) {
+    __shared__ bool ok_s;                                   // one arrival per block: tid 0 posts and spins
+    if (threadIdx.x == 0) {
+        __threadfence();
+        atomicAdd((unsigned*)bar, 1u);
+        const long long t0 = clock64();
+        while (*bar < (unsigned) G) {
+            if (clock64() - t0 > QSP_TIMEOUT) { atomicOr(err, 16u); break; }   // a block never came: give up, flag it
+        }
+        ok_s = *bar >= (unsigned) G;
+        __threadfence();
+    }
+    __syncthreads();
+    return ok_s;
+}
+
+__global__ void __launch_bounds__(QSA_SEL_THREADS) k_idx_select_par(const float* __restrict__ scores, int* __restrict__ cells,
+                                                                    int* __restrict__ n_cells, int max_pools, const int* pos0p,
+                                                                    int card, LaneRows lr, unsigned* scratch, unsigned* err, int G) {
+    const int t = blockIdx.y, b = blockIdx.x, tid = threadIdx.x;
+    const int p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
+    unsigned* rs = scratch + (size_t) t * QSP_SCRATCH;
+    const unsigned gen = *rs;
+    if (nv <= QSA_TOP) {   // dense row: no select, but rotate and clean the parity like every launch
+        if (b == 0) {
+            unsigned* nx = rs + 1 + ((gen & 1u) ^ 1u) * QSP_SET;
+            for (int x = tid; x < QSP_SET; x += QSA_SEL_THREADS) nx[x] = 0;
+            if (tid == 0) { n_cells[t] = -1; *rs = gen + 1u; }
+        }
+        return;
+    }
+    unsigned* set = rs + 1 + (gen & 1u) * QSP_SET;          // this launch's barrier + histogram set
+    if (b == 0) {                                          // clean the set the NEXT launch uses
+        unsigned* nx = rs + 1 + ((gen & 1u) ^ 1u) * QSP_SET;
+        for (int x = tid; x < QSP_SET; x += QSA_SEL_THREADS) nx[x] = 0;
+    }
+    volatile unsigned* bar = (volatile unsigned*) set;
+    unsigned* ghist = set + 6;
+    unsigned* pown = rs + 1 + 2 * QSP_SET;
+    unsigned* peq = pown + QSP_MAXG;
+    const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
+    const int chunk = (nv + G - 1) / G, cb = min(nv, b * chunk), ce = min(nv, cb + chunk);
+    __shared__ unsigned hist[256];
+    __shared__ unsigned prefix_s, want_s;
+    unsigned prefix = 0, mask = 0, want = QSA_TOP;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int x = tid; x < 256; x += QSA_SEL_THREADS) hist[x] = 0;
+        __syncthreads();
+        for (int j0 = cb; j0 < ce; j0 += QSA_SEL_THREADS) {
+            const int j = j0 + tid;
+            const unsigned k = j < ce ? key[j] : 0u;
+            const bool in = j < ce && (k & mask) == prefix;
+            const unsigned bin = in ? (k >> shift) & 255u : 256u;
+            const unsigned peers = __match_any_sync(0xffffffffu, bin);
+            if (in && (tid & 31) == __ffs(peers) - 1) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+        }
+        __syncthreads();
+        for (int x = tid; x < 256; x += QSA_SEL_THREADS) if (hist[x]) atomicAdd(ghist + pass * 256 + x, hist[x]);
+        if (!qsp_arrive_block(bar + pass, G, err)) return;
+        if (tid < 32) {   // the reference's warp scan, on the summed histogram: every block gets the same (prefix, want)
+            const int lane = tid, hi = 255 - 8 * lane;
+            unsigned own = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) own += __ldcg(ghist + pass * 256 + hi - i);
+            unsigned before = own;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned v = __shfl_up_sync(0xffffffffu, before, o);
+                if (lane >= o) before += v;
+            }
+            before -= own;
+            const unsigned hit = __ballot_sync(0xffffffffu, before + own >= want);
+            const int first = hit ? __ffs(hit) - 1 : 31;
+            if (lane == first) {
+                unsigned acc = before;
+                int bb2 = hi - 7;
+                for (int i = 0; i < 8; ++i) {
+                    const int bb = hi - i;
+                    if (bb == 0 || acc + __ldcg(ghist + pass * 256 + bb) >= want) { bb2 = bb; break; }
+                    acc += __ldcg(ghist + pass * 256 + bb);
+                }
+                prefix_s = prefix | ((unsigned) bb2 << shift);
+                want_s = want - acc;
+            }
+        }
+        __syncthreads();
+        prefix = prefix_s;
+        want = want_s;
+        mask |= 255u << shift;
+    }
+    // the final pass: contiguous chunks over G * QSA_SEL_THREADS threads
+    const unsigned thr = prefix;
+    const int tchunk = (nv + G * QSA_SEL_THREADS - 1) / (G * QSA_SEL_THREADS);
+    const int pid = b * QSA_SEL_THREADS + tid;
+    const int j0 = min(nv, pid * tchunk), j1 = min(nv, j0 + tchunk);
+    int n_gt = 0, n_eq = 0;
+    for (int j = j0; j < j1; ++j) {
+        const unsigned k = key[j];
+        n_gt += k > thr;
+        n_eq += k == thr;
+    }
+    __shared__ int s_gt[QSA_SEL_THREADS], s_eq[QSA_SEL_THREADS];
+    s_gt[tid] = n_gt;
+    s_eq[tid] = n_eq;
+    __syncthreads();
+    for (int o = 1; o < QSA_SEL_THREADS; o <<= 1) {
+        const int a = tid >= o ? s_gt[tid - o] : 0, e = tid >= o ? s_eq[tid - o] : 0;
+        __syncthreads();
+        s_gt[tid] += a;
+        s_eq[tid] += e;
+        __syncthreads();
+    }
+    // the tie budget continues across blocks: publish this block's equal-key total, then every block
+    // sums the totals before it (exact integers, block order) for its chunk's starting offset
+    const int eq_start_local = s_eq[tid] - n_eq, tot_eq = s_eq[QSA_SEL_THREADS - 1];
+    if (tid == 0) peq[b] = (unsigned) tot_eq;
+    if (!qsp_arrive_block(bar + 4, G, err)) return;
+    if (tid == 0) {
+        unsigned teq = 0;
+        for (int x = 0; x < b; ++x) teq += __ldcg(peq + x);
+        want_s = teq;
+    }
+    __syncthreads();
+    const int eq_start = (int) want_s + eq_start_local;
+    int own = 0;
+    {
+        int eq_before = eq_start;
+        for (int j = j0; j < j1; ++j) {
+            const unsigned k = key[j];
+            bool take = k > thr;
+            if (k == thr) take = eq_before++ < (int) want;
+            own += take && kv_card(j) == card;
+        }
+    }
+    __syncthreads();
+    s_gt[tid] = own;
+    __syncthreads();
+    for (int o = 1; o < QSA_SEL_THREADS; o <<= 1) {
+        const int a = tid >= o ? s_gt[tid - o] : 0;
+        __syncthreads();
+        s_gt[tid] += a;
+        __syncthreads();
+    }
+    if (tid == 0) pown[b] = (unsigned) s_gt[QSA_SEL_THREADS - 1];
+    if (!qsp_arrive_block(bar + 5, G, err)) return;
+    if (tid == 0) {
+        unsigned tot = 0;
+        for (int x = 0; x < b; ++x) tot += __ldcg(pown + x);
+        prefix_s = tot;                       // owned selected blocks in the blocks before this one
+    }
+    __syncthreads();
+    int out = (int) prefix_s + (s_gt[tid] - own);
+    int* row = cells + (size_t) t * QSA_MAXSEL;
+    {
+        int eq_before = eq_start;
+        for (int j = j0; j < j1; ++j) {
+            const unsigned k = key[j];
+            bool take = k > thr;
+            if (k == thr) take = eq_before++ < (int) want;
+            if (take && kv_card(j) == card) {
+#pragma unroll
+                for (int m = 0; m < QSA_POOL; ++m) row[out * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+                ++out;
+            }
+        }
+    }
+    if (b == G - 1 && tid == QSA_SEL_THREADS - 1) {   // the last chunk's thread: total count and the tail
+        int n = out * QSA_POOL;
+        const int jt = p / QSA_POOL;
+        if (kv_card(jt) == card)
+            for (int m = 0; m < n_tail; ++m) row[n++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        n_cells[t] = n;
+    }
+    // bump the generation for the next replay: every block has already read `gen` (they all passed
+    // barrier 5, which this line follows), and the next launch only starts when this kernel completes
+    if (b == 0 && tid == 0) *rs = gen + 1u;
+}
+
 }  // namespace

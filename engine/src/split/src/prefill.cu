@@ -46,6 +46,13 @@ namespace {
 
 constexpr size_t PF_WH = (size_t) 16 << 20;                      // halves: a dense matrix's f16 staging (larger ones go in slices)
 
+// the router's rows as cublas sees them: NEXP + 1 (its rows, then the shared expert's gate row) padded to a whole 8.
+// At the odd 513 cublas leaves its tensor-core path for this shape altogether (real shape, 4096 columns: m 513 runs its
+// fp32 SIMT sgemm in 517 us, m 520 runs an f16 tensor-core kernel in 177 us; ldo alone, 513 rows on a 516 or 520 stride,
+// stays on the slow path). Row NEXP has to stay inside the product, because k_pfr_addend reads its sigmoid, so the pad
+// rides along as zero rows: they add nothing to any logit and leave the 512 expert rows' values as they were.
+constexpr int PF_ROUTER_M = NEXP + 8;
+
 // buffers carved from a block (aligned to 256 bytes); with base null it only sums the sizes
 struct Arena {
     char* base;
@@ -206,7 +213,7 @@ __global__ void k_pf_top10(const float* __restrict__ logits, int C, int* __restr
     if (t >= C) return;
     float v[NEXP / 32];
 #pragma unroll
-    for (int i = 0; i < NEXP / 32; ++i) v[i] = logits[(size_t) t * (NEXP + 1) + lane + 32 * i];
+    for (int i = 0; i < NEXP / 32; ++i) v[i] = logits[(size_t) t * PF_ROUTER_M + lane + 32 * i];
     unsigned taken = 0;
     float top0 = 0.f, z = 0.f, wk = 0.f;
 #pragma unroll 1
@@ -335,7 +342,7 @@ struct Engine::Pf {
     __half* xh;                       // f16 activations, up to a chunk's rows of D
     float *R, *xf, *rs, *lo32, *up32, *mixed, *bo_a, *bo_f, *inj_a, *inj_f;
     __half* lo16;
-    __half* routh;                    // the router's rows as f16 [NEXP + 1][N] (FNX_PF_ROUTER_F16)
+    __half* routh;                    // the router's rows as f16 [PF_ROUTER_M][N], the rows past NEXP kept zero (FNX_PF_ROUTER_F16)
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
@@ -722,7 +729,7 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
         float s = 0.f;
 #pragma unroll
         for (int k = 0; k < TOPK; ++k) s = fmaf(topw[t * TOPK + k], part[((size_t) t * TOPK + k) * N + i], s);
-        x[e] = fmaf(pf_sigm(logits[(size_t) t * (NEXP + 1) + NEXP]), part[((size_t) C * TOPK + t) * N + i], s);
+        x[e] = fmaf(pf_sigm(logits[(size_t) t * PF_ROUTER_M + NEXP]), part[((size_t) C * TOPK + t) * N + i], s);
     }
 }
 
@@ -948,8 +955,11 @@ void Engine::prefill_alloc() {
         p->widx = from_big((size_t) qsa_rows() * N);
         p->wh = palloc<__half>(PF_WH);
         p->xh = palloc<__half>((size_t) pf_c_ * D);
-        if (env_flag("FNX_PF_ROUTER_F16"))
-            p->routh = palloc<__half>((size_t) (NEXP + 1) * N);
+        if (env_flag("FNX_PF_ROUTER_F16")) {
+            p->routh = palloc<__half>((size_t) PF_ROUTER_M * N);
+            // only the rows through NEXP are written each layer: the tensor-core rows above them stay zero
+            ckc(cudaMemset(p->routh, 0, (size_t) PF_ROUTER_M * N * sizeof(__half)), "router rows");
+        }
         p->R = palloc<float>((size_t) pf_c_ * D);
         p->rs = palloc<float>((size_t) pf_c_ * HC);
         p->lo32 = palloc<float>((size_t) pf_c_ * LR);
@@ -965,7 +975,7 @@ void Engine::prefill_alloc() {
             const void* q = p->xq;
             own([q] { q8_untwin(q); });
         }
-        p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
+        p->logits = palloc<float>((size_t) pf_c_ * PF_ROUTER_M);
         p->topw = palloc<float>((size_t) pf_c_ * TOPK);
         p->topi = palloc<int>((size_t) pf_c_ * TOPK);
         p->cnt = palloc<int>(NEXP);
@@ -1748,9 +1758,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         k_bf16_f16<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router_bf, (size_t) (NEXP + 1) * N, p.routh);
                     else
                         k_f32_f16<<<grid_for((size_t) (NEXP + 1) * N), 256, 0, s>>>(L.router, (size_t) (NEXP + 1) * N, p.routh);
-                    pf_gemm(p, p.routh, NEXP + 1, N, p.xh, C, p.logits, NEXP + 1, s);
+                    pf_gemm(p, p.routh, PF_ROUTER_M, N, p.xh, C, p.logits, PF_ROUTER_M, s);
                 } else
-                    pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
+                    pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, PF_ROUTER_M);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);

@@ -8,6 +8,7 @@
 #include "memlock.hpp"
 #include "rope_gguf.hpp"
 #include "tensor_convert.hpp"   // conv::bf16_source / conv::convert_bf16: the router's bf16 rows (k_router_route's bf16 path)
+#include "load_trace.hpp"       // FNX_LOAD_TRACE: the phase timers this file holds most of
 
 #include "store.hpp"
 #if FNX_HIP
@@ -393,6 +394,8 @@ struct Up {
     // nor filled here: the engine puts them in its arena (Engine::arena_fill); until then its experts point at RAM
     void expert_cache(const std::vector<std::vector<char>>& res, const std::vector<const char*>& hgu, const std::vector<const char*>& hdn,
                       const std::vector<double>* arena_score) {
+        const auto t_ec = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE phase 7: this card's cache, pools to tables
+        int filled = 0;                                       // slots whose bytes were copied here (the rest were already slots)
         ExpertCache& ec = c.ec;
         const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
         const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
@@ -455,6 +458,7 @@ struct Up {
             const LayerW& L = c.L[(size_t) (i / NEXP)];
             char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
             if (hgu[(size_t) i] != at) {
+                ++filled;
                 ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
                 ck(cudaMemcpy(at + ec.dn_off[p], hdn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "expert cache: fill");
             }
@@ -495,6 +499,15 @@ struct Up {
         cudaMemGetInfo(&free_b, &total_b);
         std::fprintf(stderr, "[DEBUG-FNX] card %d expert_cache DONE: pools=%d, total_slots=%d, gpu_used=%.2f GiB, host_pinned=%.2f GiB, free_vram=%.2f GiB%c",
                      c.dev, ec.n_pools, ec.n_slots, (double) c.bytes / (1ULL << 30), (double) c.host_bytes / (1ULL << 30), (double) free_b / (1ULL << 30), 10);
+        if (trace::on()) {   // the pool bytes only add up for the line, so the loop runs with the switch on
+            size_t slot_b = 0;
+            for (int p = 0; p < ec.n_pools; ++p) slot_b += (size_t) ec.n[p] * ec.slot_bytes[p];
+            FNX_TRACE_CARD(7, c.dev, "done", trace::ms_since(t_ec),
+                           "%d pool(s), %d slots (%d of them copied from their host copy, the rest were DMA'd into place by the "
+                           "loader), arena pool %d; %.2f GiB of slots on the card, %.2f GiB page-locked host, %.2f GiB of VRAM free after it",
+                           ec.n_pools, ec.n_slots, filled, ec.arena_pool, (double) slot_b / (1ULL << 30),
+                           (double) c.host_bytes / (1ULL << 30), (double) free_b / (1ULL << 30));
+        }
     }
     // row r of t (counting every matrix's rows, in order), which must be one of its rows: a row list made from the model's
     // geometry would otherwise read the next tensor's bytes from the mapping when a GGUF's tensor is shorter than it
@@ -901,6 +914,11 @@ static std::vector<std::pair<size_t, size_t>> g_layer_exp_sizes;
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
                Store* store, bool host_experts, const Gguf& gg) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
+    // FNX_LOAD_TRACE phase 6: this card's place chain, from its first tensor to its last. A card's thread waits inside
+    // it for the Stager's groups, so the four cards' spans say who was reading and who was placing.
+    const auto t_card = std::chrono::steady_clock::now();
+    FNX_TRACE_CARD(6, c.dev, "start", trace::ms_from_start(t_card), "card %d's place chain begins (dev %d), %d layers", c.dev, c.dev, NL);
+    int direct_here = 0;   // this card's layers whose experts went straight from the group buffer into their slots
     Up up{c, store};
     up.pipe = load_pipe() && !store;   // FNX_LOAD_PIPE: this card's layers may place their experts straight from the buffer
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
@@ -1027,7 +1045,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             // it. A layer whose experts the loader converted (a file's 2-bit ones) has its bytes in a malloc'd copy
             // rather than the group buffer: that layer keeps the gather, as every layer does with the switch off.
             const bool direct = up.pipe && st.locked_data(l, tg.name) && st.locked_data(l, tu.name) && st.locked_data(l, tdn.name);
-            if (direct) ++g_direct_layers;
+            if (direct) { ++g_direct_layers; ++direct_here; }
             if (!direct) {
                 w.gu_e = up.expert_rows2(tg, tu, c.ff0, c.ff1, w.gu_e_stride, nullptr);
                 w.down_e = up.expert_cols(tdn, c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
@@ -1198,6 +1216,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
     c.out = up.dense(up.rows_h(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
+    FNX_TRACE_CARD(6, c.dev, "finish", trace::ms_since(t_card),
+                   "%d of %d layers put their routed experts straight into their slots from the page-locked group buffer; "
+                   "%.2f GiB on the card, %.2f GiB page-locked host; from +%.0f ms to +%.0f ms of the process",
+                   direct_here, NL, (double) c.bytes / (1ULL << 30), (double) c.host_bytes / (1ULL << 30),
+                   trace::ms_since(trace::t0, t_card), trace::ms_from_start());
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
         Up ue{c, store, &c.expert_mem};
@@ -1219,6 +1242,9 @@ struct MtpFiles {
     std::vector<uint8_t> gate_b, up_b, down_b;   // the experts' blocks: [512][640][2560], [512][640][2560], [512][2560][640]
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
+    // for FNX_LOAD_TRACE phase 9: how long the expert unpack took and how big it is
+    double experts_ms = 0.0;
+    size_t experts_b = 0;
     explicit MtpFiles(const std::string& dir) {
 #ifdef _WIN32
         HANDLE hf = CreateFileA((dir + "/dense.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1302,6 +1328,7 @@ struct MtpFiles {
     // bits 2 (j % 4)) minus one, times the scale. Q4_0 keeps 32 values per block: nibble = code + 7 (value i low,
     // i + 16 high), the same scale for both halves of a Q2_0 block.
     void experts(const std::string& path) {
+        const auto t_ex = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE phase 9's expert part
         constexpr int H = N, F = FF, NE = NEXP;
         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
@@ -1345,6 +1372,8 @@ struct MtpFiles {
                 row(&blob[O_D + r * ROW_D], &blob[O_DS + r * SC_D * 2], F, &down_b[((size_t) e * H + r) * qrow_d]);
         }
         std::fclose(f);
+        experts_ms = trace::ms_since(t_ex);
+        experts_b = gate_b.size() + up_b.size() + down_b.size();
     }
     // experts-q4_0.bin / experts-q8_0.bin: gate, up, down, each [512][rows] rows of 32-value blocks of `bb` bytes
     void experts_blocks(const std::string& path, uint32_t type, size_t bb) {
@@ -1565,20 +1594,33 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
     }
+    // FNX_LOAD_TRACE phase 9: the draft layer's files mapped, its dense.txt table read, its experts unpacked
+    const auto t_mtp_read = std::chrono::steady_clock::now();
     const MtpFiles files(dir);
+    FNX_TRACE(9, trace::ms_since(t_mtp_read), "%zu dense tensor(s) mapped from %s/dense.txt (%.2f GiB), its experts unpacked "
+              "into %.2f GiB of gate/up/down in %.1f ms; from +%.0f to +%.0f ms of the process",
+              files.t.size(), dir.c_str(), (double) files.size / (1ULL << 30), (double) files.experts_b / (1ULL << 30),
+              files.experts_ms, trace::ms_since(trace::t0, t_mtp_read), trace::ms_from_start());
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {
         cards[c].dv0 = std::min((int) vocab.size(), c * step);
         cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
     }
+    // FNX_LOAD_TRACE phase 10: the draft layer onto the cards, one thread each
+    const auto t_mtp_place = std::chrono::steady_clock::now();
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
+            const auto t_mc = std::chrono::steady_clock::now();
             try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+            FNX_TRACE_CARD(10, c, "done", trace::ms_since(t_mc), "card %d's draft layer (%d of the %zu draft vocabulary rows)",
+                           m.cards[c].dev, cards[c].dv1 - cards[c].dv0, vocab.size());
         });
     for (auto& t : th) t.join();
+    FNX_TRACE(10, trace::ms_since(t_mtp_place), "%d card threads, draft vocabulary %zu tokens; from +%.0f to +%.0f ms of the process",
+              NCARD, vocab.size(), trace::ms_since(trace::t0, t_mtp_place), trace::ms_from_start());
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) {
             free_mtp_cards(cards);   // no destructor runs for a constructor that throws
@@ -1702,9 +1744,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
         const bool all = lock_tables({ple_table, tok_embd}).empty();
+        const double lock_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
-                     (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                     (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read", lock_s);
+        FNX_TRACE(3, lock_s * 1000.0, "read and page-locked %s + %s: %.1f GB, %s; from +%.0f ms to +%.0f ms of the process",
+                  tok_embd->name.c_str(), ple_table->name.c_str(), (tok_embd->nbytes + ple_table->nbytes) / 1e9,
+                  all ? "all of it locked" : "only what the lock limit allowed", trace::ms_since(trace::t0, t0), trace::ms_from_start());
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
     for (int64_t v : g.ia(p + "ple.head_offsets")) ple_off.push_back((uint64_t) v);
@@ -1842,6 +1887,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             }
             layer_pool[l] = (int) (it - pool_types.begin());
         }
+        const auto t_cap = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE phase 4: the probe and the auto-cap together
         double min_free_gib = 999.0;
         for (int c = 0; c < NCARD; ++c) {
             ck(cudaSetDevice(cards[c].dev), "cudaSetDevice");
@@ -1942,6 +1988,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                          (double) (total_exp_b - cur_vram_b) / (1ULL << 30),
                          pool_cnt[0], pool_cnt[1], pool_cnt[2], pool_cnt[3], 10);
         }
+        FNX_TRACE(4, trace::ms_since(t_cap), "%d cards' free VRAM probed (min %.2f GiB), then the auto-cap: %.2f GiB of the "
+                  "%.2f GiB of routed experts left in VRAM, %.1f GiB a card kept free (FNX_VRAM_RESERVE_GIB)",
+                  NCARD, min_free_gib, (double) cur_vram_b / (1ULL << 30), (double) total_exp_b / (1ULL << 30), reserve_gib);
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
@@ -1975,6 +2024,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     g.free_bf_backups();   // every card has its router's bf16 copy: the load-time backup is done
     // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
     // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
+    const auto t_tail = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE phase 8
     for (int s = 0; s < g.shards(); ++s) {
         advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
         int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
@@ -1982,6 +2032,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(fd);
         }
+    }
+    if (trace::on()) {
+        size_t mapped_b = 0;
+        for (int s = 0; s < g.shards(); ++s) mapped_b += g.shard_size(s);
+        FNX_TRACE(8, trace::ms_since(t_tail), "%d shard(s): MADV_DONTNEED on %.1f GiB of mapping, then POSIX_FADV_DONTNEED on "
+                  "the same files; from +%.0f to +%.0f ms of the process", g.shards(), (double) mapped_b / (1ULL << 30),
+                  trace::ms_since(trace::t0, t_tail), trace::ms_from_start());
     }
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;

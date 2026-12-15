@@ -8,6 +8,7 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -172,6 +173,8 @@ private:
     std::string error_;
     std::atomic<size_t> disk_bytes_{0}, cache_bytes_{0};
     double read_s_ = 0;
+    std::chrono::steady_clock::time_point t_made_;   // the Stager's own construction, for FNX_LOAD_TRACE's phase 5
+    bool first_line_ = false;                        // phase 5 said (under mu_)
     std::thread reader_;
     void run();
     void read_group(G& gr);

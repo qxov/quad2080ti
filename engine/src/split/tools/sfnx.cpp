@@ -44,6 +44,7 @@
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/load_trace.hpp"   // FNX_LOAD_TRACE: phase 15 and the skipped-line report
 #include "../src/static_params.hpp"
 #include "../src/lookup.hpp"
 #include "../src/session.hpp"
@@ -1305,6 +1306,11 @@ int main(int argc, char** argv) {
         // when it is not the standing rule, so the line the logs already carry keeps its shape by default
         const int lw = fnx::lookup_w();
         const std::string lw_s = lw == 1 ? std::string() : " w" + std::to_string(lw);
+        // FNX_LOAD_TRACE phase 15: everything above - the GGUF, the draft layer, the Engine, the lanes and the warm-up -
+        // is what the "loaded in" line says as one number; then the phases this start never reached.
+        FNX_TRACE(15, fnx::trace::ms_from_start(), "process start to this line: model, draft layer, Engine, %d lane(s) and the "
+                  "warm-up; %d cards; this is the wall a restart costs before INFO/READY", a.batch, fnx::NCARD);
+        fnx::trace::report_missing();
         std::fprintf(stderr,
                      "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d%s, %d slot(s); %d cards, sums between them %s; K/V pool "
                      "(%s) %d positions free; VRAM free %s MiB\n",

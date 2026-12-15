@@ -26,6 +26,7 @@
 #include <regex>
 #include <stdexcept>
 
+#include "load_trace.hpp"
 #include "tensor_convert.hpp"
 
 namespace fnx {
@@ -129,6 +130,9 @@ Gguf::Gguf(const std::string& first) {
     } else {
         load_shard(first, true);
     }
+    const auto t_hdr = std::chrono::steady_clock::now();
+    FNX_TRACE(1, trace::ms_from_start(t_hdr), "%zu shard(s), %zu tensor(s) in the tables; the process point is C++ dynamic "
+                                              "init, before main", maps_.size(), tensors_.size());
     convert_small_tensors();
 }
 
@@ -141,7 +145,11 @@ void Gguf::convert_small_tensors() {
     for (const auto& kv : tensors_)
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
     iq_experts_ = mixed;
-    if (!mixed) return;
+    if (!mixed) {
+        if (trace::on())
+            trace::skipped(2, "the file's routed experts need no conversion: nothing here calls conv::convert");
+        return;
+    }
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
     // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
     // the same vectors in the same order as before and the bytes do not depend on the thread count.  STRATA_CONVERT_THREADS=1 is the old single-threaded loop.
@@ -168,6 +176,14 @@ void Gguf::convert_small_tensors() {
         jobs.push_back({&t, want, false, &owned_.back()});
     }
     const int n_threads = convert_threads((int) jobs.size());
+    const auto t_conv0 = std::chrono::steady_clock::now();
+    size_t conv_src_b = 0;
+    if (trace::on()) {
+        for (const Job& j : jobs) conv_src_b += j.t->nbytes;
+        FNX_TRACE_SUB(2, "start", trace::ms_from_start(t_conv0), "%zu job(s) on %d thread(s); %.2f GiB in the file's types "
+                          "(the number here is the time since the process start)", jobs.size(), n_threads,
+                      (double) conv_src_b / (1ull << 30));
+    }
     std::atomic<size_t> next{0};
     std::exception_ptr failed;
     std::mutex failed_mu;
@@ -196,6 +212,14 @@ void Gguf::convert_small_tensors() {
     }
     if (failed) std::rethrow_exception(failed);
     converted_ = (int) jobs.size();
+    if (trace::on()) {
+        size_t conv_dst_b = 0;
+        for (const Job& j : jobs) conv_dst_b += j.t->nbytes;   // convert() leaves the tensor holding its new bytes
+        FNX_TRACE_SUB(2, "finish", trace::ms_since(t_conv0), "%zu job(s), %d thread(s), %.2f GiB read -> %.2f GiB written, "
+                          "from +%.0f ms to +%.0f ms of the process", jobs.size(), n_threads,
+                      (double) conv_src_b / (1ull << 30), (double) conv_dst_b / (1ull << 30),
+                      trace::ms_since(trace::t0, t_conv0), trace::ms_since(trace::t0));
+    }
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
 }
 
@@ -395,6 +419,7 @@ void Stager::set_host_allocator(BufGet get, BufPut put) {
 
 Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahead) : g_(g), consumers_(consumers), ahead_(ahead) {
     if (consumers < 1 || ahead < 1) throw std::runtime_error("stager: needs a consumer and a group ahead");
+    t_made_ = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE's phase 5 counts from here
     buf_get_ = g_buf_get;   // page-locked buffers when a caller asked for them; the free must match the get
     buf_put_ = g_buf_put;
 #ifdef _WIN32
@@ -531,6 +556,14 @@ void Stager::run() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             gr.ready = true;
+            if (trace::on() && !first_line_) {   // phase 5: the place chain's first bytes (once, for the first group)
+                first_line_ = true;
+                trace::phase(5, trace::ms_since(t_made_), "group %d of %zu, %.0f MiB into a %s buffer (every buffer is %zu MiB), "
+                             "%d group(s) held, the reads so far %.0f MiB from the page cache and %.0f MiB from the disk",
+                             (int) (&gr - groups_.data()), groups_.size(), (double) gr.bytes / (1ull << 20),
+                             locked_bufs_ == bufs_ && bufs_ ? "page-locked" : "plain", buf_bytes_ >> 20, held_,
+                             cache_bytes_.load() >> 20, disk_bytes_.load() >> 20);
+            }
         }
         cv_.notify_all();
     }

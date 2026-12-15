@@ -2,6 +2,7 @@
 #include "card_check.hpp"
 #include "env.hpp"
 #include "kernels.hpp"      // q8_split_slices: the load-time split of a dense Q8_0 tensor, done on the card
+#include "load_pipe.hpp"   // FNX_LOAD_PIPE: the host-side parts of the place chain (geometry, slot walk, Q8_0 split)
 #include "static_params.hpp"
 #include "expert_residency.hpp"
 #include "memlock.hpp"
@@ -34,7 +35,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <atomic>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <type_traits>
 #include <cmath>
@@ -290,17 +294,48 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
     return gs;
 }
 
-// the column slicers take block indices that the callers count in 32-value blocks (ff0 / 32, HS / 32, HD / 32)
-TypeInfo block32(const Tensor& t) {
-    const TypeInfo ti = type_info(t.type);
-    if (ti.block != 32) throw std::runtime_error(t.name + ": sliced by columns, which needs 32-value blocks, not " + std::to_string(ti.block));
-    return ti;
+// ---------------------------------------------------------------- FNX_LOAD_PIPE: page-locked group buffers
+// The Stager reads a layer's tensors into one buffer that the four card threads slice and send to their cards. Plain
+// memory means every one of those sends is the driver's bounce copy; page-locking the buffer once (there are only a
+// few, reused from group to group) makes them DMA. The getter must return 4096-aligned bytes: the O_DIRECT reads ask
+// for that. cudaHostRegister works on the aligned block directly; if the driver will not lock it, the buffer stays
+// plain and the Stager reports that, and the loader keeps its old chain.
+namespace {
+std::mutex g_pipe_mu;
+std::set<void*> g_pipe_locked;
+// what the four card threads actually chose, for the line at the end of the load: a layer goes direct only when its
+// own group buffer came back page-locked and none of its three expert tensors was converted on the way in.
+std::atomic<int> g_direct_layers{0};
+}  // namespace
+
+void* pipe_buf_get(size_t bytes, bool& locked) {
+    void* p = nullptr;
+    if (posix_memalign(&p, 4096, bytes) != 0) return nullptr;
+    const cudaError_t e = cudaHostRegister(p, bytes, cudaHostRegisterDefault);
+    if (e == cudaSuccess) {
+        std::lock_guard<std::mutex> lk(g_pipe_mu);
+        g_pipe_locked.insert(p);
+        locked = true;
+    } else
+        std::fprintf(stderr, "fnx: FNX_LOAD_PIPE: %zu MiB of group buffer could not be page-locked (%s): plain memory\n",
+                     bytes >> 20, cudaGetErrorString(e));
+    return p;
 }
+
+void pipe_buf_put(void* p) {
+    if (!p) return;
+    std::lock_guard<std::mutex> lk(g_pipe_mu);
+    if (g_pipe_locked.erase(p)) cudaHostUnregister(p);
+}
+
+// the column slicers' block32() and the place chain's geometry live in src/load_pipe.hpp, where the host-only probe
+// (probes/q20c) runs the same functions the loader does
 
 struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
+    bool pipe = false;   // set by load_card: FNX_LOAD_PIPE, so its group bytes are page-locked and the experts can go direct
     template <typename T> T* alloc(size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
@@ -309,6 +344,9 @@ struct Up {
         c.bytes += bytes;
         return (T*) d;
     }
+    // With FNX_LOAD_PIPE the bytes being handed here are often already page-locked (the Stager's group buffer), and
+    // cudaMemcpy from page-locked memory is the DMA itself: no driver bounce, no intermediate copy of the same bytes.
+    // The routed experts skip this call entirely (load_card's direct placement writes their slots).
     template <typename T> T* put(const void* host, size_t bytes) {
         T* d = alloc<T>(bytes);
         ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
@@ -498,13 +536,20 @@ struct Up {
         }
         return put<uint16_t>(h.data(), h.size() * 2);
     }
-    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are). The move is a
-    // permutation of the block bytes, so the card makes of them what the host loop used to: the tensor stays where the
-    // upload put it, and q and d are written beside it. The old form brought the whole tensor back and sent the two
-    // halves out again: three crossings of the bus, and the split's CPU time, for bytes that only change place.
-    // The Q8_0 copy is freed once the split has read it, so the tensor costs its Q8_0 bytes and its split bytes at the
-    // same time while both exist; the split walks the copy in slices of FNX_Q8SPLIT_CHUNK_MIB (256) so that one launch
-    // holds a slice of it at a time.
+    // a matrix gathered on the host and not on a card yet. dense() takes these and splits the Q8_0 ones here, so the
+    // bytes cross the bus once instead of three times (up, back down so the host can split them, back up again).
+    // rows()/rows2()/cols() gather with the very same code and upload the bytes unchanged.
+    struct Host {
+        DW w;                      // the shape the gatherer describes, w.p null until the bytes go up
+        std::vector<uint8_t> h;    // exactly the bytes an upload would carry
+    };
+    // a dense matrix that is already on the card for q8s_gemv: Q8_0 slices move to the split layout (other types stay
+    // as they are). The move is a permutation of the block bytes, so the card makes of them what the host loop used to:
+    // the tensor stays where the upload put it, and q and d are written beside it. The old form brought the whole
+    // tensor back and sent the two halves out again: three crossings of the bus, and the split's CPU time, for bytes
+    // that only change place. The Q8_0 copy is freed once the split has read it, so the tensor costs its Q8_0 bytes and
+    // its split bytes at the same time while both exist; the split walks the copy in slices of
+    // FNX_Q8SPLIT_CHUNK_MIB (256) so that one launch holds a slice of it at a time.
     DW dense(DW w) {
         if (w.type != T_Q8_0) return w;
         const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
@@ -520,6 +565,21 @@ struct Up {
         if (track) track->erase(std::remove(track->begin(), track->end(), (void*) w.p), track->end());   // not freed twice
         c.bytes -= bytes;
         w.p = nullptr;
+        return w;
+    }
+    // the same matrix while it is still on the host: the Q8_0 split runs before the first upload, so these bytes cross
+    // the bus once instead of three times. The two buffers are what dense() above ends up with - that one splits the
+    // bytes it read back from the card, this one splits the bytes it is about to send, and the read-back and the send
+    // are cudaMemcpy of the same bytes. The split itself (load_pipe.hpp's q8_split_host) is that loop, verbatim.
+    DW dense(Host&& x) {
+        if (x.w.type != T_Q8_0) return put_h(std::move(x));
+        std::vector<int8_t> q;
+        std::vector<uint16_t> d;
+        q8_split_host(x.h.data(), x.h.size(), q, d);
+        DW w = std::move(x.w);
+        w.p = nullptr;
+        w.s.q = put<int8_t>(q.data(), q.size());
+        w.s.d = put<uint16_t>(d.data(), d.size() * 2);
         return w;
     }
     // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)
@@ -558,32 +618,38 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
-    DW rows(const Tensor& t, const std::vector<int>& rows) {
-        DW w;
-        w.type = t.type;
-        w.n_in = (int) t.ne[0];
-        w.n_out = (int) rows.size();
-        w.row_bytes = t.row_bytes();
-        std::vector<uint8_t> h(rows.size() * w.row_bytes);
-        for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&h[i * w.row_bytes], row_of(t, rows[i], w.row_bytes), w.row_bytes);
-        w.p = put<uint8_t>(h.data(), h.size());
-        return w;
+    // the gathered matrix goes up as one buffer, exactly as rows()/rows2()/cols() uploaded it
+    DW put_h(Host&& x) {
+        x.w.p = put<uint8_t>(x.h.data(), x.h.size());
+        return std::move(x.w);
     }
+    // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
+    Host rows_h(const Tensor& t, const std::vector<int>& rows) {
+        Host x;
+        const MatGeo g = rows_geo(t, rows);
+        x.w.type = g.type;
+        x.w.n_in = g.n_in;
+        x.w.n_out = g.n_out;
+        x.w.row_bytes = g.row_bytes;
+        x.h.resize(g.bytes);
+        gather_rows(x.h.data(), t, g, rows);
+        return x;
+    }
+    DW rows(const Tensor& t, const std::vector<int>& rows) { return put_h(rows_h(t, rows)); }
     // rows r1 of t1 then rows r2 of t2 (same type and row width), one matrix
+    Host rows2_h(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2) {
+        Host x;
+        const MatGeo g = rows2_geo(t1, r1, t2, r2);
+        x.w.type = g.type;
+        x.w.n_in = g.n_in;
+        x.w.n_out = g.n_out;
+        x.w.row_bytes = g.row_bytes;
+        x.h.resize(g.bytes);
+        gather_rows2(x.h.data(), t1, r1, t2, r2, g);
+        return x;
+    }
     DW rows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2) {
-        if (t1.type != t2.type || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
-        DW w;
-        w.type = t1.type;
-        w.n_in = (int) t1.ne[0];
-        w.n_out = (int) (r1.size() + r2.size());
-        w.row_bytes = t1.row_bytes();
-        std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
-        size_t o = 0;
-        for (int r : r1) { std::memcpy(&h[o], row_of(t1, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
-        for (int r : r2) { std::memcpy(&h[o], row_of(t2, r, w.row_bytes), w.row_bytes); o += w.row_bytes; }
-        w.p = put<uint8_t>(h.data(), h.size());
-        return w;
+        return put_h(rows2_h(t1, r1, t2, r2));
     }
 #if FNX_27B
     // rows r1 of t1, r2 of t2, then r3 of t3, one matrix
@@ -632,24 +698,19 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
-    DW cols(const Tensor& t, const std::vector<int>& blocks) {
-        const TypeInfo ti = block32(t);
-        DW w;
-        w.type = t.type;
-        w.n_in = (int) blocks.size() * ti.block;
-        w.n_out = (int) t.ne[1];
-        w.row_bytes = blocks.size() * ti.bytes;
-        const size_t src_row = t.row_bytes();
-        for (int b : blocks)
-            if (b < 0 || (size_t) (b + 1) * ti.bytes > src_row)
-                throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(src_row / ti.bytes));
-        std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
-        for (int r = 0; r < w.n_out; ++r)
-            for (size_t b = 0; b < blocks.size(); ++b)
-                std::memcpy(&h[(size_t) r * w.row_bytes + b * ti.bytes], t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
-        w.p = put<uint8_t>(h.data(), h.size());
-        return w;
+    Host cols_h(const Tensor& t, const std::vector<int>& blocks) {
+        Host x;
+        size_t block_bytes = 0;
+        const MatGeo g = cols_geo(t, blocks, block_bytes);
+        x.w.type = g.type;
+        x.w.n_in = g.n_in;
+        x.w.n_out = g.n_out;
+        x.w.row_bytes = g.row_bytes;
+        x.h.resize(g.bytes);
+        gather_cols(x.h.data(), t, blocks, g, block_bytes);
+        return x;
     }
+    DW cols(const Tensor& t, const std::vector<int>& blocks) { return put_h(cols_h(t, blocks)); }
     // per expert: rows [r0, r1) (gate / up), expert-major
     static void row_range(const Tensor& t, int r0, int r1) {
         if (r0 < 0 || r1 <= r0 || r1 > t.ne[1])
@@ -672,24 +733,21 @@ struct Up {
     }
     // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
     DW expert_rows2(const Tensor& t1, const Tensor& t2, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
-        if (t1.type != t2.type || t1.ne[0] != t2.ne[0] || t1.ne[2] != t2.ne[2]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
-        row_range(t1, r0, r1);
-        row_range(t2, r0, r1);
+        const GuGeo g = gu_geo(t1, t2, r0, r1);   // the checks and sizes of load_pipe.hpp, the same words as before
         DW w;
-        w.type = t1.type;
-        w.n_in = (int) t1.ne[0];
-        w.n_out = 2 * (r1 - r0);
-        w.row_bytes = t1.row_bytes();
-        stride = (size_t) w.n_out * w.row_bytes;
-        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
+        w.type = g.type;
+        w.n_in = g.n_in;
+        w.n_out = g.n_out;
+        w.row_bytes = g.row_bytes;
+        stride = g.stride;
         std::vector<uint8_t> tmp;
-        const size_t bytes = (size_t) t1.ne[2] * stride;
+        const size_t bytes = (size_t) t1.ne[2] * g.stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
         for (int64_t e = 0; e < t1.ne[2]; ++e) {
-            std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
-            std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            std::memcpy(&h[e * g.stride], gu_window_a(g, t1, (size_t) e), g.half);
+            std::memcpy(&h[e * g.stride + g.half], gu_window_b(g, t2, (size_t) e), g.half);
         }
-        place(w, h, bytes, stride, host_of);
+        place(w, h, bytes, g.stride, host_of);
         return w;
     }
     // f32 tensors' rows one after another
@@ -723,24 +781,20 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
-        const TypeInfo ti = block32(t);
+        const DnGeo g = dn_geo(t, b0, b1);   // the checks and sizes of load_pipe.hpp, the same words as before
         DW w;
-        w.type = t.type;
-        w.n_in = (b1 - b0) * ti.block;
-        w.n_out = (int) t.ne[1];
-        w.row_bytes = (size_t) (b1 - b0) * ti.bytes;
-        stride = (size_t) w.n_out * w.row_bytes;
-        const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;
-        if (b0 < 0 || b1 <= b0 || (size_t) b1 * ti.bytes > src_row)
-            throw std::runtime_error(t.name + ": blocks [" + std::to_string(b0) + ", " + std::to_string(b1) + ") asked for, a row has " +
-                                     std::to_string(src_row / ti.bytes));
+        w.type = g.type;
+        w.n_in = g.n_in;
+        w.n_out = g.n_out;
+        w.row_bytes = g.row_bytes;
+        stride = g.stride;
         std::vector<uint8_t> tmp;
-        const size_t bytes = (size_t) t.ne[2] * stride;
+        const size_t bytes = (size_t) t.ne[2] * g.stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
         for (int64_t e = 0; e < t.ne[2]; ++e)
             for (int r = 0; r < w.n_out; ++r)
-                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
-        place(w, h, bytes, stride, host_of);
+                std::memcpy(&h[e * g.stride + (size_t) r * g.row_bytes], dn_row(g, t, (size_t) e, r), g.row_bytes);
+        place(w, h, bytes, g.stride, host_of);
         return w;
     }
 };
@@ -848,6 +902,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                Store* store, bool host_experts, const Gguf& gg) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
+    up.pipe = load_pipe() && !store;   // FNX_LOAD_PIPE: this card's layers may place their experts straight from the buffer
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
@@ -928,9 +983,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.router = up.f32_cat_bf16(gi, gs, N, w, gg);
         else w.router = up.f32_cat(gi, gs, N);
         if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
+            w.qkvz = up.dense(up.rows2_h(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
-            w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
+            w.ssm_out = up.dense(up.cols_h(L(l, "ssm_out.weight"), vblocks));
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -941,10 +996,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
-            w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
-            w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
-            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
+            w.wq = up.dense(up.rows_h(L(l, "attn_q.weight"), qrows_all));
+            w.wk = up.dense(up.rows_h(L(l, "attn_k.weight"), kvrows_all));
+            w.wv = up.dense(up.rows_h(L(l, "attn_v.weight"), kvrows_all));
+            w.wo = up.dense(up.cols_h(L(l, "attn_output.weight"), woblocks));
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -962,8 +1017,34 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         if (!resident.empty() && !store && !arena_score && g_layer_exp_sizes.size() == (size_t) NL) {
             const char* sw_env = std::getenv("FNX_SWAP_SLOTS");
             const int swap_slots = sw_env ? std::max(0, std::atoi(sw_env)) : 64;
-            w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, nullptr);
-            w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
+            const Tensor& tg = L(l, "ffn_gate_exps.weight");
+            const Tensor& tu = L(l, "ffn_up_exps.weight");
+            const Tensor& tdn = L(l, "ffn_down_exps.weight");
+            const GuGeo gg = gu_geo(tg, tu, c.ff0, c.ff1);
+            const DnGeo gd = dn_geo(tdn, c.ff0 / 32, c.ff1 / 32);
+            // FNX_LOAD_PIPE: with this group's bytes page-locked, one expert's gate | up and down go to their address
+            // by DMA and neither temp in between exists: not the host gather of the whole layer, not the VRAM copy of
+            // it. A layer whose experts the loader converted (a file's 2-bit ones) has its bytes in a malloc'd copy
+            // rather than the group buffer: that layer keeps the gather, as every layer does with the switch off.
+            const bool direct = up.pipe && st.locked_data(l, tg.name) && st.locked_data(l, tu.name) && st.locked_data(l, tdn.name);
+            if (direct) ++g_direct_layers;
+            if (!direct) {
+                w.gu_e = up.expert_rows2(tg, tu, c.ff0, c.ff1, w.gu_e_stride, nullptr);
+                w.down_e = up.expert_cols(tdn, c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
+            } else {   // the shape expert_rows2 / expert_cols would describe; the bytes stay where the Stager put them
+                w.gu_e.type = gg.type;
+                w.gu_e.n_in = gg.n_in;
+                w.gu_e.n_out = gg.n_out;
+                w.gu_e.row_bytes = gg.row_bytes;
+                w.gu_e.p = nullptr;
+                w.gu_e_stride = gg.stride;
+                w.down_e.type = gd.type;
+                w.down_e.n_in = gd.n_in;
+                w.down_e.n_out = gd.n_out;
+                w.down_e.row_bytes = gd.row_bytes;
+                w.down_e.p = nullptr;
+                w.down_e_stride = gd.stride;
+            }
             ExpertCache& ec = c.ec;
             if (l == 0) {
                 std::vector<std::pair<size_t, size_t>> psizes;
@@ -1000,27 +1081,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 ec.n_slots = total_s;
             }
             const int p = ec.pool_of[l];
-            int slot_in_p = 0;
-            for (int ll = 0; ll < l; ++ll)
-                if (ec.pool_of[ll] == p)
-                    for (int ee = 0; ee < NEXP; ++ee)
-                        if (resident[(size_t) ll][(size_t) ee]) ++slot_in_p;
-            const int immortal_lim = ec.n[p] > swap_slots ? (ec.n[p] - swap_slots) : 0;
-            int need_host = 0;
-            int sim_slot = slot_in_p;
-            for (int e = 0; e < NEXP; ++e) {
-                if (resident[(size_t) l][(size_t) e]) {
-                    if (sim_slot >= immortal_lim) ++need_host;
-                    ++sim_slot;
-                } else {
-                    ++need_host;
-                }
-            }
+            const SlotPlan plan = layer_slot_plan(resident, l, slots_before_layer(resident, ec.pool_of, l, p, NEXP),
+                                                  ec.n[p], swap_slots, NEXP);
             const size_t exp_b = w.gu_e_stride + w.down_e_stride;
             char* h_block = nullptr;
             char* d_mapped = nullptr;
-            if (need_host > 0) {
-                const size_t h_bytes = (size_t) need_host * exp_b;
+            if (plan.need_host > 0) {
+                const size_t h_bytes = (size_t) plan.need_host * exp_b;
                 ck(cudaHostAlloc((void**) &h_block, h_bytes, cudaHostAllocMapped), "direct loader: host swap buf");
                 ck(cudaHostGetDevicePointer((void**) &d_mapped, (void*) h_block, 0), "direct loader: mapped ptr");
                 c.host_bytes += h_bytes;
@@ -1029,45 +1096,66 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 c.cpu_host_gu.resize((size_t) NL * NEXP, nullptr);
                 c.cpu_host_dn.resize((size_t) NL * NEXP, nullptr);
             }
-            int h_idx = 0;
+            // one expert's gate | up (dst: its pool slot, or its block of the layer's swap buffer): from the gather's
+            // temp, exactly as before, or from the windows the Stager laid out, the same bytes at the same addresses
+            auto put_gu = [&](char* dst, size_t pe, bool host_dst) {
+                if (!direct) {
+                    ck(cudaMemcpyAsync(dst, (const char*) w.gu_e.p + pe * w.gu_e_stride, w.gu_e_stride,
+                                       host_dst ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, (cudaStream_t) 0),
+                       host_dst ? "direct loader: swap gu" : "direct loader: vram gu");
+                    return;
+                }
+                if (host_dst) {   // page-locked on both sides: the gather's two memcpys, straight into the swap block
+                    std::memcpy(dst, gu_window_a(gg, tg, pe), gg.half);
+                    std::memcpy(dst + gg.half, gu_window_b(gg, tu, pe), gg.half);
+                    return;
+                }
+                ck(cudaMemcpyAsync(dst, gu_window_a(gg, tg, pe), gg.half, cudaMemcpyHostToDevice, (cudaStream_t) 0), "pipe: gate rows");
+                ck(cudaMemcpyAsync(dst + gg.half, gu_window_b(gg, tu, pe), gg.half, cudaMemcpyHostToDevice, (cudaStream_t) 0), "pipe: up rows");
+            };
+            auto put_dn = [&](char* dst, size_t pe, bool host_dst) {
+                if (!direct) {
+                    ck(cudaMemcpyAsync(dst, (const char*) w.down_e.p + pe * w.down_e_stride, w.down_e_stride,
+                                       host_dst ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, (cudaStream_t) 0),
+                       host_dst ? "direct loader: swap dn" : "direct loader: vram dn");
+                    return;
+                }
+                if (host_dst) {
+                    for (int r = 0; r < gd.n_out; ++r)
+                        std::memcpy(dst + (size_t) r * gd.row_bytes, dn_row(gd, tdn, pe, r), gd.row_bytes);
+                    return;
+                }
+                // expert_cols' strided copy as one call: n_out rows of row_bytes, src_row apart in the file's layout
+                ck(cudaMemcpy2DAsync(dst, gd.row_bytes, dn_window(gd, tdn, pe), gd.src_row, gd.row_bytes, (size_t) gd.n_out,
+                                     cudaMemcpyHostToDevice, (cudaStream_t) 0), "pipe: down columns");
+            };
             for (int e = 0; e < NEXP; ++e) {
-                const char* src_gu = (const char*) w.gu_e.p + (size_t) e * w.gu_e_stride;
-                const char* src_dn = (const char*) w.down_e.p + (size_t) e * w.down_e_stride;
-                if (resident[(size_t) l][(size_t) e]) {
-                    char* at = ec.pool[p] + (size_t) slot_in_p * ec.slot_bytes[p];
-                    ck(cudaMemcpyAsync(at, src_gu, w.gu_e_stride, cudaMemcpyDeviceToDevice, (cudaStream_t)0), "direct loader: vram gu");
-                    ck(cudaMemcpyAsync(at + ec.dn_off[p], src_dn, w.down_e_stride, cudaMemcpyDeviceToDevice, (cudaStream_t)0), "direct loader: vram dn");
-                    if (slot_in_p < immortal_lim) {
-                        hg[e] = at;
-                        hd[e] = at + ec.dn_off[p];
-                    } else {
-                        char* dst_h = h_block + (size_t) h_idx * exp_b;
-                        char* dst_d = d_mapped + (size_t) h_idx * exp_b;
-                        ++h_idx;
-                        ck(cudaMemcpyAsync(dst_h, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: swap gu");
-                        ck(cudaMemcpyAsync(dst_h + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: swap dn");
-                        hg[e] = dst_d;
-                        hd[e] = dst_d + w.gu_e_stride;
-                        c.cpu_host_gu[(size_t) l * NEXP + e] = dst_h;
-                        c.cpu_host_dn[(size_t) l * NEXP + e] = dst_h + w.gu_e_stride;
-                    }
-                    ++slot_in_p;
-                } else {
-                    char* dst_h = h_block + (size_t) h_idx * exp_b;
-                    char* dst_d = d_mapped + (size_t) h_idx * exp_b;
-                    ++h_idx;
-                    ck(cudaMemcpyAsync(dst_h, src_gu, w.gu_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold gu");
-                    ck(cudaMemcpyAsync(dst_h + w.gu_e_stride, src_dn, w.down_e_stride, cudaMemcpyDeviceToHost, (cudaStream_t)0), "direct loader: cold dn");
+                const size_t pe = (size_t) e;   // ship-all has no FNX_EXPERTS_HALF (the 3d672a9e2 experiment is not in this line): logical e is physical e
+                char* at = plan.slot[e] >= 0 ? ec.pool[p] + (size_t) plan.slot[e] * ec.slot_bytes[p] : nullptr;
+                if (at) {
+                    put_gu(at, pe, false);
+                    put_dn(at + ec.dn_off[p], pe, false);
+                }
+                if (plan.swap[e] >= 0) {
+                    char* dst_h = h_block + (size_t) plan.swap[e] * exp_b;
+                    char* dst_d = d_mapped + (size_t) plan.swap[e] * exp_b;
+                    put_gu(dst_h, pe, true);
+                    put_dn(dst_h + w.gu_e_stride, pe, true);
                     hg[e] = dst_d;
                     hd[e] = dst_d + w.gu_e_stride;
                     c.cpu_host_gu[(size_t) l * NEXP + e] = dst_h;
                     c.cpu_host_dn[(size_t) l * NEXP + e] = dst_h + w.gu_e_stride;
+                } else {
+                    hg[e] = at;
+                    hd[e] = at + ec.dn_off[p];
                 }
             }
             ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: sync (cudaStream_t)0");
-            ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
-            ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
-            c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
+            if (!direct) {   // the gather's two VRAM temporaries: this layer is through with them
+                ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
+                ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
+                c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
+            }
             w.gu_e.p = w.down_e.p = nullptr;
             if (c.dev == 0 && (l == 0 || l == 15 || l == 31 || l == 47)) {
                 size_t free_b = 0, total_b = 0;
@@ -1079,8 +1167,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
             w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         }
-        w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
-        w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+        w.sh_gu = up.dense(up.rows2_h(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
+        w.sh_down = up.dense(up.cols_h(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
         if (l == PLE_LAYER) {
             const Tensor& pk = L(l, "ple_key.weight");
@@ -1092,8 +1180,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             if (pv.ne[0] != N || pv.ne[1] != N)
                 throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
-            c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
-            c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
+            c.ple_key = up.dense(up.rows_h(pk, range(0, (int) pk.ne[1])));
+            c.ple_value = up.dense(up.rows_h(pv, range(0, (int) pv.ne[1])));
             c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
             c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
             c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);
@@ -1108,7 +1196,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
-    c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+    c.out = up.dense(up.rows_h(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
@@ -1857,6 +1945,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
+    // FNX_LOAD_PIPE: the Stager's group buffers come page-locked, so the bytes the four card threads send to their
+    // cards are read by DMA instead of by the driver's bounce copy, and the loader may skip the temporaries between
+    // the buffer and the card. Off by default; with it off every line of the place chain is what it was.
+    const bool pipe = load_pipe();
+    if (pipe) Stager::set_host_allocator(pipe_buf_get, pipe_buf_put);
     Stager st(g, stage_groups(g), NCARD);
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
@@ -1896,6 +1989,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (pipe) {   // which place chain ran: the line an A/B of a load reads
+        const int nl = g_direct_layers.load();
+        std::fprintf(stderr, "fnx: FNX_LOAD_PIPE on: %d of %d card-layers put their routed experts straight into their slots"
+                             " from the group buffer, which came back page-locked=%s\n",
+                     nl, NL * NCARD, st.pinned() ? "yes" : "no");
+        if (!nl) std::fprintf(stderr, "fnx: FNX_LOAD_PIPE: nothing went direct: the place chain ran as it does with the switch off\n");
+    }
 }
 
 void Model::choose_residency() {

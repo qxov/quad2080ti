@@ -126,6 +126,17 @@ public:
     const Tensor& t(int group, const std::string& name);   // waits until the group is read; throws after abort()
     void done(int group);
     void abort(const std::string& why);                    // a consumer failed: wakes and ends everything
+    // A group's host buffer is plain posix_memalign memory, which the cards can only read through the driver's bounce
+    // copy. set_host_allocator() before a Stager is built hands its buffers to a getter that may return page-locked
+    // memory instead (its `locked` out says whether it did) and the matching free; the getter must return PAGE(4096)-
+    // aligned memory, because the O_DIRECT reads require that. The Stager keeps the pair it was constructed with, so
+    // every buffer is freed the way it was got. pinned() answers for the buffers allocated so far; locked_data() says
+    // whether one tensor's bytes are in the page-locked buffer at all (a tensor the loader converted lives elsewhere).
+    using BufGet = void* (*)(size_t bytes, bool& locked);
+    using BufPut = void (*)(void* p);
+    static void set_host_allocator(BufGet get, BufPut put);
+    bool pinned();
+    bool locked_data(int group, const std::string& name);
     // what was read: from the disk / from the page cache, bytes, and the seconds the reads took (reading only)
     size_t disk_bytes() const { return disk_bytes_; }
     size_t cache_bytes() const { return cache_bytes_; }
@@ -152,6 +163,9 @@ private:
 #endif
     std::vector<uint8_t*> free_;   // buffers given back, for the next groups
     size_t buf_bytes_ = 0;
+    BufGet buf_get_ = nullptr;     // this Stager's allocator (the process-wide one at its construction)
+    BufPut buf_put_ = nullptr;
+    size_t bufs_ = 0, locked_bufs_ = 0;   // buffers got, and how many of them came back page-locked
     int consumers_, ahead_, held_ = 0;
     std::mutex mu_;
     std::condition_variable cv_;

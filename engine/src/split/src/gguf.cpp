@@ -384,10 +384,19 @@ constexpr uint64_t PAGE = 4096;
 constexpr uint64_t PIECE = 16ull << 20;   // 4 threads x 16 MiB: 3.4 GB/s from the NVMe; more of either did not read faster
 constexpr int READERS = 4;
 constexpr uint64_t MERGE_GAP = 1ull << 20;   // tensors closer than this in a file are read as one range
+Stager::BufGet g_buf_get = nullptr;   // the process-wide group-buffer allocator set_host_allocator installs
+Stager::BufPut g_buf_put = nullptr;
 }  // namespace
+
+void Stager::set_host_allocator(BufGet get, BufPut put) {
+    g_buf_get = get;
+    g_buf_put = put;
+}
 
 Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahead) : g_(g), consumers_(consumers), ahead_(ahead) {
     if (consumers < 1 || ahead < 1) throw std::runtime_error("stager: needs a consumer and a group ahead");
+    buf_get_ = g_buf_get;   // page-locked buffers when a caller asked for them; the free must match the get
+    buf_put_ = g_buf_put;
 #ifdef _WIN32
     for (int s = 0; s < g.shards(); ++s) {
         HANDLE hf = CreateFileA(g.shard_path(s).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -468,8 +477,14 @@ Stager::~Stager() {
     for (uint8_t* b : free_) if (b) _aligned_free(b);
     for (void* h : plain_handle_) CloseHandle((HANDLE) h);
 #else
-    for (G& gr : groups_) std::free(gr.buf);
-    for (uint8_t* b : free_) std::free(b);
+    for (G& gr : groups_) {
+        if (buf_put_) buf_put_(gr.buf);
+        else std::free(gr.buf);
+    }
+    for (uint8_t* b : free_) {
+        if (buf_put_) buf_put_(b);
+        else std::free(b);
+    }
     for (int fd : plain_fd_) ::close(fd);
     for (int fd : direct_fd_)
         if (fd >= 0) ::close(fd);
@@ -494,8 +509,16 @@ void Stager::run() {
                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
 #else
                 void* p = nullptr;
-                if (posix_memalign(&p, PAGE, std::max(buf_bytes_, PAGE)))
+                bool locked = false;
+                if (buf_get_) p = buf_get_(std::max(buf_bytes_, PAGE), locked);   // may hand back page-locked memory
+                else if (posix_memalign(&p, PAGE, std::max(buf_bytes_, PAGE))) p = nullptr;
+                if (!p)
                     throw std::runtime_error("stager: " + std::to_string(buf_bytes_ >> 20) + " MiB for a group's buffer");
+                {
+                    std::lock_guard<std::mutex> lk2(mu_);   // pinned() reads these two counters
+                    ++bufs_;
+                    if (locked) ++locked_bufs_;
+                }
 #endif
                 buf = (uint8_t*) p;
             }
@@ -609,6 +632,18 @@ void Stager::done(int group) {
         --held_;
     }
     cv_.notify_all();
+}
+
+bool Stager::pinned() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return bufs_ != 0 && locked_bufs_ == bufs_;   // every buffer got so far is page-locked
+}
+
+bool Stager::locked_data(int group, const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (bufs_ == 0 || locked_bufs_ != bufs_) return false;
+    const G& gr = groups_.at((size_t) group);
+    return gr.fixed.count(name) == 0;   // a tensor the loader converted: its bytes are a malloc'd copy, not the buffer's
 }
 
 void Stager::abort(const std::string& why) {

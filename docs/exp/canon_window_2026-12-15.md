@@ -19,6 +19,20 @@ the config's two model paths (args[1], vision.model) switched to `…-canon-0000
 - rollback (23:47–23:48) restored `strata-iq3_s-tp4.clean.json.snapshot`; prod is on the original shards,
   health 200, text pin 008c0210046d79855850f77bdd639a30 reproduces on both boots.
 
+## the smoking gun (from the two boots' own lines)
+- `fnx: router bf16 rows at load: 0.0 MiB (the file's routers were not BF16: f32 only)` on canon, against
+  `126.1 MiB (a bf16 copy went to every card)` + `k_router_route rows: BF16 (bf16 copy built, FNX_RR_BF16=1)`
+  on the original shards: the canon file stores the routers already converted, so `bf_backups_` is empty
+  (gguf.cpp:166 wants BF16 in the file) and the routers go through `up.f32_cat` instead (model.cpp:968-984).
+  The pinned build still says FNX_RR_BF16=1 - the promise and the path disagree.
+- `FNX_LOAD_PIPE on: 192 of 192 card-layers` on canon vs `156 of 192` on the originals: that is why placement
+  dropped to 7.9 s - every card-layer can now go straight by DMA.
+- `ring error 2` decodes (per the code reading) as bit 2 = a non-finite or >65504 value in an inter-card sum
+  (pf_common.cuh:117/127/147/225/259, thrown prefill.cu:1836-1839); a timeout would have been bits 1/4/16 or the
+  "a pass did not finish in 120 s" line. So the boot did not stall, it computed a bad number - consistent with
+  the router path change, not with the ring transport itself. The ring geometry never reads GGUF bytes and has
+  no Q2_0 assumption (the expert pool sizes Q2_0 as nbytes*2 == the Q4_0 repack, model.cpp:1834-1836).
+
 ## open question (diagnosis delegated)
 `ring error 2` on canon but never on original shards: the ring transport is device-side, so a file-type change
 should not reach it; but placement layouts differ (Q4_0 down windows). A/B diagnosis by code reading was

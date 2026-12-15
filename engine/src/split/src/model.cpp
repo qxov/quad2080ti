@@ -6,6 +6,7 @@
 #include "static_params.hpp"
 #include "expert_residency.hpp"
 #include "memlock.hpp"
+#include "mtp_experts.hpp"   // the draft layer's experts.bin unpack (the same function probes/q20m compares at 1/8/16 threads)
 #include "rope_gguf.hpp"
 #include "tensor_convert.hpp"   // conv::bf16_source / conv::convert_bf16: the router's bf16 rows (k_router_route's bf16 path)
 #include "load_trace.hpp"       // FNX_LOAD_TRACE: the phase timers this file holds most of
@@ -1242,9 +1243,10 @@ struct MtpFiles {
     std::vector<uint8_t> gate_b, up_b, down_b;   // the experts' blocks: [512][640][2560], [512][640][2560], [512][2560][640]
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
-    // for FNX_LOAD_TRACE phase 9: how long the expert unpack took and how big it is
+    // for FNX_LOAD_TRACE phase 9: how long the expert unpack took, how big it is, and on how many threads it ran
     double experts_ms = 0.0;
     size_t experts_b = 0;
+    int experts_threads = 1;
     explicit MtpFiles(const std::string& dir) {
 #ifdef _WIN32
         HANDLE hf = CreateFileA((dir + "/dense.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1327,53 +1329,25 @@ struct MtpFiles {
     // fp16 scales (gate/up rows, 40 each; down rows, 10 each). Q2_0: value j of a 64-value block is code j (byte j / 4,
     // bits 2 (j % 4)) minus one, times the scale. Q4_0 keeps 32 values per block: nibble = code + 7 (value i low,
     // i + 16 high), the same scale for both halves of a Q2_0 block.
+    //
+    // FNX_MTP_THREADS unpacks it on several threads (src/mtp_experts.hpp): each expert's rows come from its own blob and
+    // land at [expert][row] in the three buffers, so the experts are dealt out in ranges that touch disjoint bytes and
+    // the bytes cannot depend on the thread count; 1 is the loop this replaced, reading one stream in order. The gate
+    // tool probes/q20m runs this same function at 1, 8 and 16 threads on the real file and hashes the three buffers.
     void experts(const std::string& path) {
         const auto t_ex = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE phase 9's expert part
-        constexpr int H = N, F = FF, NE = NEXP;
-        constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
-        constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
-        constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
 #if !FNX_27B
-        static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
+        static_assert(mtp_q2_geom(N, FF, NEXP).blob == 1382400, "Strata's Q2_0 expert blob");
 #endif
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) throw std::runtime_error("mtp: cannot open " + path);
-        const size_t qrow_gu = (size_t) H / 32 * 18, qrow_d = (size_t) F / 32 * 18;
-        gate_b.resize((size_t) NE * F * qrow_gu);
-        up_b.resize((size_t) NE * F * qrow_gu);
-        down_b.resize((size_t) NE * H * qrow_d);
+        const MtpQ2Geom g = mtp_q2_geom(N, FF, NEXP);
         etype = T_Q4_0;
-        std::vector<uint8_t> blob(BLOB);
-        // one row of n values: codes (n / 4 bytes) and n / 64 scales -> n / 32 Q4_0 blocks
-        auto row = [](const uint8_t* codes, const uint8_t* scales, int n, uint8_t* out) {
-            for (int b = 0; b < n / 64; ++b) {
-                uint16_t d;
-                std::memcpy(&d, scales + b * 2, 2);
-                const uint8_t* c = codes + b * 16;
-                auto code = [&](int j) { return (c[j / 4] >> (2 * (j % 4))) & 3; };
-                for (int h = 0; h < 2; ++h) {
-                    uint8_t* o = out + (size_t) (2 * b + h) * 18;
-                    std::memcpy(o, &d, 2);
-                    for (int i = 0; i < 16; ++i)
-                        o[2 + i] = (uint8_t) ((code(32 * h + i) + 7) | ((code(32 * h + 16 + i) + 7) << 4));
-                }
-            }
-        };
-        for (int e = 0; e < NE; ++e) {
-            if (std::fread(blob.data(), 1, BLOB, f) != BLOB) {
-                std::fclose(f);
-                throw std::runtime_error("mtp: experts.bin is truncated");
-            }
-            for (int r = 0; r < F; ++r) {
-                row(&blob[(2 * r) * ROW_GU], &blob[O_GS + (2 * r) * SC_GU * 2], H, &gate_b[((size_t) e * F + r) * qrow_gu]);
-                row(&blob[(2 * r + 1) * ROW_GU], &blob[O_GS + (2 * r + 1) * SC_GU * 2], H, &up_b[((size_t) e * F + r) * qrow_gu]);
-            }
-            for (int r = 0; r < H; ++r)
-                row(&blob[O_D + r * ROW_D], &blob[O_DS + r * SC_D * 2], F, &down_b[((size_t) e * H + r) * qrow_d]);
-        }
-        std::fclose(f);
+        experts_threads = mtp_q2_threads(g.NE);
+        mtp_q2_parse(path, g, experts_threads, gate_b, up_b, down_b);
         experts_ms = trace::ms_since(t_ex);
         experts_b = gate_b.size() + up_b.size() + down_b.size();
+        std::fprintf(stderr, "fnx: mtp experts.bin: %.2f GiB unpacked to Q4_0 in %.1f ms on %d thread(s) (%s)\n",
+                     (double) g.blob * (double) g.NE / (1ULL << 30), experts_ms, experts_threads,
+                     experts_threads == 1 ? "FNX_MTP_THREADS=1: the single-thread read" : "FNX_MTP_THREADS");
     }
     // experts-q4_0.bin / experts-q8_0.bin: gate, up, down, each [512][rows] rows of 32-value blocks of `bb` bytes
     void experts_blocks(const std::string& path, uint32_t type, size_t bb) {
@@ -1598,9 +1572,9 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     const auto t_mtp_read = std::chrono::steady_clock::now();
     const MtpFiles files(dir);
     FNX_TRACE(9, trace::ms_since(t_mtp_read), "%zu dense tensor(s) mapped from %s/dense.txt (%.2f GiB), its experts unpacked "
-              "into %.2f GiB of gate/up/down in %.1f ms; from +%.0f to +%.0f ms of the process",
+              "into %.2f GiB of gate/up/down in %.1f ms on %d thread(s); from +%.0f to +%.0f ms of the process",
               files.t.size(), dir.c_str(), (double) files.size / (1ULL << 30), (double) files.experts_b / (1ULL << 30),
-              files.experts_ms, trace::ms_since(trace::t0, t_mtp_read), trace::ms_from_start());
+              files.experts_ms, files.experts_threads, trace::ms_since(trace::t0, t_mtp_read), trace::ms_from_start());
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {

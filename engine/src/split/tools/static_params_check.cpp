@@ -149,6 +149,7 @@ int main(int argc, char** argv) {
     row("FNX_CPU_MOE", b(fnx::env_int("FNX_CPU_MOE", 0) != 0), b(fnx::stat::CPU_MOE != 0), "engine.cu, session.cpp");
     row("FNX_PF_ATT_PIECES", i(fnx::env_int("FNX_PF_ATT_PIECES", 4)), i(fnx::stat::PF_ATT_PIECES), "prefill.cu attention exchange (old default 4)");
     row("FNX_DRAFT_ADAPT", b(fnx::env_int("FNX_DRAFT_ADAPT", 1) != 0), b(fnx::stat::DRAFT_ADAPT != 0), "session.cpp chain-length adapt");
+    row("FNX_LOAD_PIPE", b(fnx::env_flag("FNX_LOAD_PIPE")), b(true), "load_pipe.hpp: the place chain (page-locked group buffers, experts DMA'd into their slots)");
     row("FNX_BATCH_FIXED", i(fnx::env_int("FNX_BATCH_FIXED", -1)), i(fnx::stat::BATCH_FIXED), "batch.cpp (old default -1: the plan)");
     row("FNX_RR_BF16", b(fnx::env_int("FNX_RR_BF16", 0) != 0), b(fnx::stat::RR_BF16 != 0), "kmoe.cu router bf16 rows");
     row("FNX_HC640", i(fnx::env_int("FNX_HC640", 0)), i(fnx::stat::HC640), "khc.cu 640-column hc read");

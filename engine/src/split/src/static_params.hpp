@@ -232,6 +232,10 @@ inline const EnvPin* env_pins(int& count) {
         STAT_PIN_S("FNX_HC_PROFILE", "1"),
         STAT_PIN_S("FNX_BATCH_STATS", "1"),
         STAT_PIN_S("FNX_KV8", "1"),
+        // FNX_LOAD_PIPE: the page-locked place chain (load_pipe.hpp, model.cpp). Measured 2026-12-15 on the live
+        // box: placed 20.7 -> 10.1 s, loaded 42.3 -> 31.5 s, text and first-token logits pins identical (19 rows).
+        // Pinned on: this build has no other place chain, and an arm that wants the old one wants a different image.
+        STAT_PIN_S("FNX_LOAD_PIPE", "1"),
         STAT_PIN_I("FNX_PEER", PEER, "1"),
         STAT_PIN_I("FNX_CACHE_SLOTS", CACHE_SLOTS, "32"),
         STAT_PIN_I("FNX_PARK_MIN", PARK_MIN, "2048"),

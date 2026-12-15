@@ -18,6 +18,15 @@
 #include "gguf.hpp"
 
 namespace fnx {
+
+// f32 -> bf16, round to nearest even. fnx has exactly one of these: model.cpp's bf16 copies (hc_inj, k_idx_proj) and
+// conv::router_bf16_values below both call it, so the bytes probes/q20c hashes are the bytes a card is given.
+inline uint16_t f32_to_bf16(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
 namespace conv {
 
 inline float h2f(uint16_t h) {
@@ -308,6 +317,75 @@ inline void convert_bf16(const Tensor& t, const Gguf& g, std::vector<float>& f, 
     std::memcpy(bf.data(), it->second.data(), n * 2);
     const uint16_t* b = bf.data();
     for (size_t i = 0; i < n; ++i) { const uint32_t x = (uint32_t) b[i] << 16; std::memcpy(&f[i], &x, 4); }
+}
+
+// ---- a router's bf16 rows, whichever way the file stores the router ---------------------------------------------
+// k_router_route's bf16 path (FNX_RR_BF16) and the prefill's f16 router read a layer's router as bf16 rows, and those
+// rows must not depend on how the file happened to store the same matrix. The ordinary IQ3_S GGUF keeps its routers
+// BF16, and gguf.cpp:166 copies the file's rows into bf_backups_ when the loader converts them to F32; a canonical
+// GGUF (EXP-Q16-WT/tools/canon_gguf) keeps them F32, so no such copy exists and a loader that only knows the backup
+// puts f32-only routers on its cards and runs the router through another kernel.
+//
+//   router_bf16_values: the values the tensor holds (F32, Q8_0, F16, BF16), read through the dequantize() above and
+//     rounded to bf16 by fnx::f32_to_bf16.
+//   router_bf16_rows:  the loader's backup when it holds one of the right size (the file's own codes, unchanged),
+//     router_bf16_values otherwise.
+// A BF16 -> F32 conversion is that same dequantizer: the file's codes shifted left 16. Those values round back through
+// f32_to_bf16 to exactly the codes in the backup, so the rows built from the values and the rows taken from the file
+// are the same bytes for a BF16 file - which is what lets a canonical file's rows equal the ordinary file's.
+// model.cpp's loader calls these for every router, and probes/q20c --mode routerbf hashes what they return.
+inline void router_bf16_values(const Tensor& t, std::vector<uint16_t>& bf) {
+    size_t n = 1;
+    for (int d = 0; d < 4; ++d) n *= (size_t) t.ne[d];
+    if (t.type == T_BF16 && t.nbytes >= n * 2) {   // already the codes themselves
+        bf.resize(n);
+        std::memcpy(bf.data(), t.data, n * 2);
+        return;
+    }
+    const TypeInfo from = type_info(t.type);   // throws on a type fnx does not know
+    if (n % (size_t) from.block) throw std::runtime_error(t.name + ": not a whole number of blocks");
+    const size_t need = (n / (size_t) from.block) * (size_t) from.bytes;
+    if (t.nbytes < need)
+        throw std::runtime_error(t.name + ": " + std::to_string(t.nbytes) + " bytes, its shape asks for " + std::to_string(need));
+    std::vector<float> f(n);
+    dequantize(t.type, t.data, n, f.data());
+    bf.resize(n);
+    for (size_t i = 0; i < n; ++i) bf[i] = f32_to_bf16(f[i]);
+}
+
+inline void router_bf16_rows(const Tensor& t, const Gguf& g, std::vector<uint16_t>& bf) {
+    size_t n = 1;
+    for (int d = 0; d < 4; ++d) n *= (size_t) t.ne[d];
+    const auto it = g.bf_backups().find(t.name);
+    if (it != g.bf_backups().end() && it->second.size() == n * 2) {   // the file's own bf16 rows
+        bf.resize(n);
+        std::memcpy(bf.data(), it->second.data(), n * 2);
+        return;
+    }
+    router_bf16_values(t, bf);
+}
+
+// one layer's rows in the order a card reads them: the gate's rows, then the shared expert's row
+inline void router_bf16_cat(const Tensor& gi, const Tensor& gs, const Gguf& g, std::vector<uint16_t>& bf) {
+    std::vector<uint16_t> b1, b2;
+    router_bf16_rows(gi, g, b1);
+    router_bf16_rows(gs, g, b2);
+    bf.clear();
+    bf.reserve(b1.size() + b2.size());
+    bf.insert(bf.end(), b1.begin(), b1.end());
+    bf.insert(bf.end(), b2.begin(), b2.end());
+}
+
+// the same rows with the backup lookup switched off. A BF16 file gives both, and probes/q20c compares them: the file's
+// own codes pinned against the codes derived from the values the loader hands out.
+inline void router_bf16_cat_values(const Tensor& gi, const Tensor& gs, std::vector<uint16_t>& bf) {
+    std::vector<uint16_t> b1, b2;
+    router_bf16_values(gi, b1);
+    router_bf16_values(gs, b2);
+    bf.clear();
+    bf.reserve(b1.size() + b2.size());
+    bf.insert(bf.end(), b1.begin(), b1.end());
+    bf.insert(bf.end(), b2.begin(), b2.end());
 }
 
 // Strata's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two

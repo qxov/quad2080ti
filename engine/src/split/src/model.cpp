@@ -238,11 +238,8 @@ uint16_t f32_to_f16(float x) {
     return (uint16_t) (s | h);
 }
 
-uint16_t f32_to_bf16(float x) {
-    uint32_t u;
-    std::memcpy(&u, &x, 4);
-    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
+// f32_to_bf16 moved to tensor_convert.hpp (namespace fnx): conv::router_bf16_values and probes/q20c build a router's
+// bf16 rows with it, and the bytes that probe hashes have to be the bytes a card gets.
 
 // an F32 tensor's first n values, read on the host
 const float* f32_data(const Tensor& t, size_t n) {
@@ -310,6 +307,9 @@ std::set<void*> g_pipe_locked;
 std::atomic<int> g_direct_layers{0};
 std::atomic<int> g_mapdma_layers{0};
 std::atomic<int> g_mapdma_gate_fallback{0};
+// the bf16 router rows the card threads put on their cards, for the same line. Built from the file's bf16 rows when it
+// carried them, and from the router's values when it did not (a canonical file stores its routers F32: no backup).
+std::atomic<long long> g_router_bf_rows{0};
 }  // namespace
 
 void* pipe_buf_get(size_t bytes, bool& locked) {
@@ -831,8 +831,21 @@ struct Up {
         float* f32 = put<float>(h.data(), h.size() * 4);
         std::vector<uint16_t> hb = b1;
         hb.insert(hb.end(), b2.begin(), b2.end());
-        w.router_bf = put<uint16_t>(hb.data(), hb.size() * 2);
+        w.router_bf = put_router_bf(hb);
         return f32;
+    }
+    // the bf16 rows counted, so the line at the end of the load can say what the cards were given
+    uint16_t* put_router_bf(const std::vector<uint16_t>& hb) {
+        g_router_bf_rows += (long long) hb.size();
+        return put<uint16_t>(hb.data(), hb.size() * 2);
+    }
+    // a router's bf16 rows when the file did not carry them (a canonical set stores its routers F32 or Q8_0): the one
+    // builder conv::router_bf16_cat, which takes the file's rows from the loader's backup when it has them and rounds
+    // the values when it does not. probes/q20c --mode routerbf hashes the same call, on both files.
+    uint16_t* router_bf16(const Tensor& t1, const Tensor& t2, const Gguf& gg) {
+        std::vector<uint16_t> hb;
+        conv::router_bf16_cat(t1, t2, gg, hb);
+        return put_router_bf(hb);
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
@@ -1040,15 +1053,21 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             const uint16_t* b = (const uint16_t*) gs.data;
             for (size_t i = 0; i < (size_t) N; ++i) { const uint32_t x = (uint32_t) b[i] << 16; std::memcpy(&h[(size_t) NEXP * N + i], &x, 4); }
             w.router = up.put<float>(h.data(), h.size() * 4);
-            std::vector<uint16_t> hb((size_t) (NEXP + 1) * N);
-            std::memcpy(hb.data(), gi.data, (size_t) NEXP * N * 2);
-            std::memcpy(hb.data() + (size_t) NEXP * N, gs.data, (size_t) N * 2);
-            w.router_bf = up.put<uint16_t>(hb.data(), hb.size() * 2);
+            std::vector<uint16_t> hb;
+            conv::router_bf16_cat(gi, gs, gg, hb);   // the file's codes, copied: what those two memcpys did
+            w.router_bf = up.put_router_bf(hb);
         } else if (conv::bf16_source(gg, gi.name) == (size_t) N * NEXP * 2 && conv::bf16_source(gg, gs.name) == (size_t) N * 2)
             // the GGUF carried bf16 rows, converted to F32 at load (the loader's backup): the decode router reads the
             // bf16 codes themselves, half the bus traffic; the f32 copy stays for the prefill's sgemm and the probe
             w.router = up.f32_cat_bf16(gi, gs, N, w, gg);
-        else w.router = up.f32_cat(gi, gs, N);
+        else {
+            // the file stored the routers in a type the engine reads as it is (a canonical set keeps them F32), so the
+            // loader kept no bf16 copy of them. The f32 matrix is what it always was; the bf16 rows still go to the
+            // card, built from those values by conv::router_bf16_rows, so k_router_route and the prefill's f16 router
+            // take the same path as they do with a BF16 file. probes/q20c --mode routerbf says the two files match.
+            w.router = up.f32_cat(gi, gs, N);
+            w.router_bf = up.router_bf16(gi, gs, gg);
+        }
         if (!is_attn(l)) {
             w.qkvz = up.dense(up.rows2_h(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
             w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
@@ -2043,6 +2062,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
+    g_router_bf_rows = 0;   // counted per load: the line after the cards reports this load's rows
     // FNX_LOAD_PIPE: the Stager's group buffers come page-locked, so the bytes the four card threads send to their
     // cards are read by DMA instead of by the driver's bounce copy, and the loader may skip the temporaries between
     // the buffer and the card. Off by default; with it off every line of the place chain is what it was.
@@ -2065,11 +2085,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
-    {   // one line that proves the load path: the bf16 router rows exist only when the file's routers were BF16
-        size_t nbf = 0;
-        for (const auto& kv : g.bf_backups()) nbf += kv.second.size();
+    {   // one line that proves the load path: the bf16 router rows the cards were given, counted from what the loaders
+        // put up rather than from the file's backups - a canonical file keeps no bf16 rows of its routers, and its
+        // cards get them anyway. Per card: four cards each get the same rows, and this line prints one copy.
+        const long long nbf = g_router_bf_rows.load() * 2 / NCARD;
         std::fprintf(stderr, "fnx: router bf16 rows at load: %.1f MiB (%s)\n", nbf / 1e6,
-                     nbf ? "a bf16 copy went to every card" : "the file's routers were not BF16: f32 only");
+                     nbf ? "a bf16 copy went to every card" : "no bf16 rows built: f32 only");
     }
     g.free_bf_backups();   // every card has its router's bf16 copy: the load-time backup is done
     // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す

@@ -36,6 +36,26 @@ inline TypeInfo block32(const Tensor& t) {
 // Both arms write the same bytes to the same addresses; probes/q20c is what says so.
 inline bool load_pipe() { return env_flag("FNX_LOAD_PIPE"); }
 
+// FNX_LOAD_MAPDMA: the experimental arm of the pipe path.  It is deliberately not a static pin: setting it is a
+// runtime experiment, not a change to the engine's compiled configuration.  With FNX_LOAD_PIPE still on, the expert
+// plan can read its bytes straight from the GGUF mapping instead of from the group buffer.
+inline bool load_mapdma() { return env_flag("FNX_LOAD_MAPDMA"); }
+
+// A descriptor whose bytes are still the file mapping's own bytes (nothing converted it): its data pointer is exactly
+// base + offset.  The loader and the probe use this before they let one expert window be copied from the mapping.
+inline const uint8_t* file_mapped_data(const Gguf& g, const Tensor& t) {
+    if (t.shard < 0 || t.data == nullptr) return nullptr;
+    const uint8_t* b = g.shard_base(t.shard);
+    return t.data == b + t.offset ? t.data : nullptr;
+}
+
+// the Gguf's own descriptor for a tensor the Stager has handed out.  The name is the same; its data pointer is the
+// file mapping, not the group buffer.
+inline const Tensor* file_mapped_tensor(const Gguf& g, const std::string& name) {
+    const Tensor* t = g.find(name);
+    return t && file_mapped_data(g, *t) ? t : nullptr;
+}
+
 // a Q8_0 matrix the way q8s_gemv reads it: q = the 32 values of every 34-byte block, d = that block's f16 scale.
 // This is model.cpp's dense() loop verbatim, run on the bytes before they are uploaded instead of on the bytes after
 // they came back down: two memcpys per block, no arithmetic, so the two buffers are the same for the same input.

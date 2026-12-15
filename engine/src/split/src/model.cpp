@@ -308,6 +308,8 @@ std::set<void*> g_pipe_locked;
 // what the four card threads actually chose, for the line at the end of the load: a layer goes direct only when its
 // own group buffer came back page-locked and none of its three expert tensors was converted on the way in.
 std::atomic<int> g_direct_layers{0};
+std::atomic<int> g_mapdma_layers{0};
+std::atomic<int> g_mapdma_gate_fallback{0};
 }  // namespace
 
 void* pipe_buf_get(size_t bytes, bool& locked) {
@@ -330,6 +332,44 @@ void pipe_buf_put(void* p) {
     if (g_pipe_locked.erase(p)) cudaHostUnregister(p);
 }
 
+namespace {
+// FNX_LOAD_MAPDMA's residency gate.  The copy engine is allowed to read a tensor only when its whole mapped range is
+// already in memory; a cold mapping is 0.18 GB/s and would make the experiment slower than the pipe path.  The gate
+// checks every page (not just a sample) and falls back to the Stager's page-locked group buffer when a page is absent.
+constexpr uintptr_t kMapdmaPage = 4096;
+
+bool mapdma_range_resident(const void* p, size_t bytes, std::vector<unsigned char>& inc) {
+    if (p == nullptr || bytes == 0) return true;
+    const uintptr_t a = (uintptr_t) p & ~(kMapdmaPage - 1);
+    const uintptr_t e = (((uintptr_t) p + bytes) + kMapdmaPage - 1) & ~(kMapdmaPage - 1);
+    const size_t n = (size_t) ((e - a) / kMapdmaPage);
+    if (n == 0) return true;
+#ifdef _WIN32
+    (void) n;
+    return false;
+#else
+    if (inc.size() < n) inc.resize(n);
+    if (::mincore((void*) a, n * kMapdmaPage, inc.data()) != 0) return false;
+    for (size_t i = 0; i < n; ++i)
+        if ((inc[i] & 1) == 0) return false;
+    return true;
+#endif
+}
+
+bool mapdma_tensors_resident(const Gguf& g, const Tensor& a, const Tensor& b, const Tensor& c, std::vector<unsigned char>& inc) {
+    return file_mapped_data(g, a) && mapdma_range_resident(a.data, a.nbytes, inc) &&
+           file_mapped_data(g, b) && mapdma_range_resident(b.data, b.nbytes, inc) &&
+           file_mapped_data(g, c) && mapdma_range_resident(c.data, c.nbytes, inc);
+}
+
+struct CudaStreamGuard {
+    cudaStream_t s = nullptr;
+    ~CudaStreamGuard() {
+        if (s) cudaStreamDestroy(s);
+    }
+};
+}  // namespace
+
 // the column slicers' block32() and the place chain's geometry live in src/load_pipe.hpp, where the host-only probe
 // (probes/q20c) runs the same functions the loader does
 
@@ -338,6 +378,7 @@ struct Up {
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
     bool pipe = false;   // set by load_card: FNX_LOAD_PIPE, so its group bytes are page-locked and the experts can go direct
+    bool mapdma = false;  // FNX_LOAD_MAPDMA on top of FNX_LOAD_PIPE: resident expert windows may come straight from the GGUF mapping
     template <typename T> T* alloc(size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
@@ -915,6 +956,7 @@ static std::vector<std::pair<size_t, size_t>> g_layer_exp_sizes;
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
                Store* store, bool host_experts, const Gguf& gg) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
+    const Gguf& gfile = gg;
     // FNX_LOAD_TRACE phase 6: this card's place chain, from its first tensor to its last. A card's thread waits inside
     // it for the Stager's groups, so the four cards' spans say who was reading and who was placing.
     const auto t_card = std::chrono::steady_clock::now();
@@ -922,6 +964,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     int direct_here = 0;   // this card's layers whose experts went straight from the group buffer into their slots
     Up up{c, store};
     up.pipe = load_pipe() && !store;   // FNX_LOAD_PIPE: this card's layers may place their experts straight from the buffer
+    up.mapdma = load_mapdma() && up.pipe;
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
@@ -961,6 +1004,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     load_layers_27b(st, c, up, conv_rows, zrows, vblocks, qrows, kvrows, woblocks);
     return;
 #endif
+    // FNX_LOAD_MAPDMA: one non-default place stream for this card.  With the switch on, resident mapping copies stay
+    // queued here until one synchronize at the end of the layer walk.  A layer that falls back to the group buffer is
+    // synchronized where it is, before that group can be given back to the Stager.
+    CudaStreamGuard place_guard;
+    if (up.mapdma) ck(cudaStreamCreateWithFlags(&place_guard.s, cudaStreamNonBlocking), "FNX_LOAD_MAPDMA: place stream");
     // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
     std::vector<int> qrows_all, kvrows_all;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
@@ -1039,6 +1087,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             const Tensor& tg = L(l, "ffn_gate_exps.weight");
             const Tensor& tu = L(l, "ffn_up_exps.weight");
             const Tensor& tdn = L(l, "ffn_down_exps.weight");
+            // FNX_LOAD_MAPDMA: the same GGUF names, but the Gguf's own mapping descriptors.  They are used only when
+            // their whole bytes are mapped file bytes and the mincore gate below says the mapping is already resident.
+            const Tensor* fgu = up.mapdma ? file_mapped_tensor(gg, tg.name) : nullptr;
+            const Tensor* fuu = up.mapdma ? file_mapped_tensor(gg, tu.name) : nullptr;
+            const Tensor* fdn = up.mapdma ? file_mapped_tensor(gg, tdn.name) : nullptr;
             const GuGeo gg = gu_geo(tg, tu, c.ff0, c.ff1);
             const DnGeo gd = dn_geo(tdn, c.ff0 / 32, c.ff1 / 32);
             // FNX_LOAD_PIPE: with this group's bytes page-locked, one expert's gate | up and down go to their address
@@ -1046,7 +1099,14 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             // it. A layer whose experts the loader converted (a file's 2-bit ones) has its bytes in a malloc'd copy
             // rather than the group buffer: that layer keeps the gather, as every layer does with the switch off.
             const bool direct = up.pipe && st.locked_data(l, tg.name) && st.locked_data(l, tu.name) && st.locked_data(l, tdn.name);
+            bool use_map = false;
+            if (up.mapdma && direct && fgu && fuu && fdn) {
+                std::vector<unsigned char> inc;
+                use_map = mapdma_tensors_resident(gfile, *fgu, *fuu, *fdn, inc);
+            }
             if (direct) { ++g_direct_layers; ++direct_here; }
+            if (use_map) ++g_mapdma_layers;
+            else if (up.mapdma && direct && fgu && fuu && fdn) ++g_mapdma_gate_fallback;
             if (!direct) {
                 w.gu_e = up.expert_rows2(tg, tu, c.ff0, c.ff1, w.gu_e_stride, nullptr);
                 w.down_e = up.expert_cols(tdn, c.ff0 / 32, c.ff1 / 32, w.down_e_stride, nullptr);
@@ -1116,37 +1176,46 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 c.cpu_host_dn.resize((size_t) NL * NEXP, nullptr);
             }
             // one expert's gate | up (dst: its pool slot, or its block of the layer's swap buffer): from the gather's
-            // temp, exactly as before, or from the windows the Stager laid out, the same bytes at the same addresses
+            // temp, exactly as before, or from the windows the Stager laid out, the same bytes at the same addresses.
+            // FNX_LOAD_MAPDMA changes only the source of those same windows: the Gguf's own mapping descriptor, not
+            // the group buffer, and one stream so all cards can leave their copies queued until the layer walk ends.
+            const Tensor& src_gu_t = use_map ? *fgu : tg;
+            const Tensor& src_up_t = use_map ? *fuu : tu;
+            const Tensor& src_dn_t = use_map ? *fdn : tdn;
+            const cudaMemcpyKind map_kind = use_map ? cudaMemcpyDefault : cudaMemcpyHostToDevice;
+            const cudaStream_t place_stream = place_guard.s ? place_guard.s : (cudaStream_t) 0;
             auto put_gu = [&](char* dst, size_t pe, bool host_dst) {
                 if (!direct) {
                     ck(cudaMemcpyAsync(dst, (const char*) w.gu_e.p + pe * w.gu_e_stride, w.gu_e_stride,
-                                       host_dst ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, (cudaStream_t) 0),
+                                       host_dst ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, place_stream),
                        host_dst ? "direct loader: swap gu" : "direct loader: vram gu");
                     return;
                 }
-                if (host_dst) {   // page-locked on both sides: the gather's two memcpys, straight into the swap block
-                    std::memcpy(dst, gu_window_a(gg, tg, pe), gg.half);
-                    std::memcpy(dst + gg.half, gu_window_b(gg, tu, pe), gg.half);
+                if (host_dst) {   // page-locked destination: the gather's two memcpys, straight into the swap block
+                    std::memcpy(dst, gu_window_a(gg, src_gu_t, pe), gg.half);
+                    std::memcpy(dst + gg.half, gu_window_b(gg, src_up_t, pe), gg.half);
                     return;
                 }
-                ck(cudaMemcpyAsync(dst, gu_window_a(gg, tg, pe), gg.half, cudaMemcpyHostToDevice, (cudaStream_t) 0), "pipe: gate rows");
-                ck(cudaMemcpyAsync(dst + gg.half, gu_window_b(gg, tu, pe), gg.half, cudaMemcpyHostToDevice, (cudaStream_t) 0), "pipe: up rows");
+                ck(cudaMemcpyAsync(dst, gu_window_a(gg, src_gu_t, pe), gg.half, map_kind, place_stream),
+                   use_map ? "mapdma: gate rows" : "pipe: gate rows");
+                ck(cudaMemcpyAsync(dst + gg.half, gu_window_b(gg, src_up_t, pe), gg.half, map_kind, place_stream),
+                   use_map ? "mapdma: up rows" : "pipe: up rows");
             };
             auto put_dn = [&](char* dst, size_t pe, bool host_dst) {
                 if (!direct) {
                     ck(cudaMemcpyAsync(dst, (const char*) w.down_e.p + pe * w.down_e_stride, w.down_e_stride,
-                                       host_dst ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, (cudaStream_t) 0),
+                                       host_dst ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, place_stream),
                        host_dst ? "direct loader: swap dn" : "direct loader: vram dn");
                     return;
                 }
                 if (host_dst) {
                     for (int r = 0; r < gd.n_out; ++r)
-                        std::memcpy(dst + (size_t) r * gd.row_bytes, dn_row(gd, tdn, pe, r), gd.row_bytes);
+                        std::memcpy(dst + (size_t) r * gd.row_bytes, dn_row(gd, src_dn_t, pe, r), gd.row_bytes);
                     return;
                 }
                 // expert_cols' strided copy as one call: n_out rows of row_bytes, src_row apart in the file's layout
-                ck(cudaMemcpy2DAsync(dst, gd.row_bytes, dn_window(gd, tdn, pe), gd.src_row, gd.row_bytes, (size_t) gd.n_out,
-                                     cudaMemcpyHostToDevice, (cudaStream_t) 0), "pipe: down columns");
+                ck(cudaMemcpy2DAsync(dst, gd.row_bytes, dn_window(gd, src_dn_t, pe), gd.src_row, gd.row_bytes, (size_t) gd.n_out,
+                                     map_kind, place_stream), use_map ? "mapdma: down columns" : "pipe: down columns");
             };
             for (int e = 0; e < NEXP; ++e) {
                 const size_t pe = (size_t) e;   // ship-all has no FNX_EXPERTS_HALF (the 3d672a9e2 experiment is not in this line): logical e is physical e
@@ -1169,11 +1238,15 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                     hd[e] = at + ec.dn_off[p];
                 }
             }
-            ck(cudaStreamSynchronize((cudaStream_t)0), "direct loader: sync (cudaStream_t)0");
-            if (!direct) {   // the gather's two VRAM temporaries: this layer is through with them
-                ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
-                ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
-                c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
+            if (!use_map) {
+                // Mapping copies wait for the one final synchronize below.  A pipe/gather layer may read the group
+                // buffer that st.done() releases as soon as this loop continues, so it is synchronized where it was.
+                ck(cudaStreamSynchronize(place_stream), "direct loader: sync (cudaStream_t)0");
+                if (!direct) {   // the gather's two VRAM temporaries: this layer is through with them
+                    ck(cudaFree(w.gu_e.p), "direct loader: free temp gu");
+                    ck(cudaFree(w.down_e.p), "direct loader: free temp dn");
+                    c.bytes -= (size_t) NEXP * (w.gu_e_stride + w.down_e_stride);
+                }
             }
             w.gu_e.p = w.down_e.p = nullptr;
             if (c.dev == 0 && (l == 0 || l == 15 || l == 31 || l == 47)) {
@@ -1212,6 +1285,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         st.done(l);
     }
+    if (place_guard.s)
+        ck(cudaStreamSynchronize(place_guard.s), "direct loader: final FNX_LOAD_MAPDMA sync");
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
@@ -1972,6 +2047,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     // cards are read by DMA instead of by the driver's bounce copy, and the loader may skip the temporaries between
     // the buffer and the card. Off by default; with it off every line of the place chain is what it was.
     const bool pipe = load_pipe();
+    const bool mapdma = load_mapdma();
     if (pipe) Stager::set_host_allocator(pipe_buf_get, pipe_buf_put);
     Stager st(g, stage_groups(g), NCARD);
     std::vector<std::thread> th;
@@ -2040,6 +2116,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                              " from the group buffer, which came back page-locked=%s\n",
                      nl, NL * NCARD, st.pinned() ? "yes" : "no");
         if (!nl) std::fprintf(stderr, "fnx: FNX_LOAD_PIPE: nothing went direct: the place chain ran as it does with the switch off\n");
+    }
+    if (mapdma) {
+        std::fprintf(stderr, "fnx: FNX_LOAD_MAPDMA on: %d of %d card-layers read straight from the shard mapping"
+                             " (mincore gate: %d layers fell back)\n",
+                     g_mapdma_layers.load(), NL * NCARD, g_mapdma_gate_fallback.load());
+        if (!g_mapdma_layers.load())
+            std::fprintf(stderr, "fnx: FNX_LOAD_MAPDMA: no layer used the mapping path; the group-buffer FNX_LOAD_PIPE path ran\n");
     }
 }
 

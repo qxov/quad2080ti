@@ -20,6 +20,11 @@
 //                    the Stager's page-locked group buffers: the file's own bytes in them, and which layers the loader
 //                    is allowed to place straight from them (no CUDA here, so the lock is mlock instead of
 //                    cudaHostRegister; the Stager's hook and answers are the engine's)
+//   ./q20c <first-shard.gguf> --mode routerbf
+//                    every layer's bf16 router rows, built by conv::router_bf16_cat - the same call model.cpp's loader
+//                    hands to a card - counted and hashed. Run it on the ordinary GGUF and on the canonical one: the
+//                    digests have to be equal, or the two files drive the router through different kernels. Pass the
+//                    other file's digest as --expect <hex> and the mode says EQUAL / MISMATCH and exits non-zero.
 //
 // The card is represented by a byte buffer pre-filled with a pattern: a cudaMemcpy of bytes and a memcpy of the same
 // bytes leave the same bytes, and a hole the loader does not touch shows up as a difference. Nothing here measures
@@ -27,6 +32,7 @@
 
 #include "gguf.hpp"
 #include "load_pipe.hpp"
+#include "tensor_convert.hpp"   // conv::router_bf16_cat: a router's bf16 rows, as model.cpp builds them
 
 #include <algorithm>
 #include <cerrno>
@@ -855,15 +861,111 @@ static int mode_pin(const Gguf& g, int card, int ncard, const std::vector<int>& 
     return fails == 0 ? 0 : 1;
 }
 
+// ------------------------------------------------------------------ routerbf: the router rows a card is given
+// Every card's LayerW::router_bf: k_router_route reads it (FNX_RR_BF16) and the prefill turns it into its f16 router
+// matrix. Those rows must be the same bytes whatever the file calls its router: the ordinary IQ3_S GGUF stores them
+// BF16 (the loader copies the file's rows into bf_backups_ when it converts the tensor to F32), the canonical GGUF
+// stores them F32 and has no such copy. The rows here come from conv::router_bf16_cat, the very function the engine's
+// loader calls, in layer order 0..NL-1, the gate's rows then the shared expert's row - so two runs over the two files
+// are comparable and equal digests mean the cards would be handed identical bytes either way.
+//
+// It also hashes the rows built from the values with the backup lookup switched off (conv::router_bf16_cat_values):
+// for the BF16 file that pins the file's own codes against the codes fnx::f32_to_bf16 gets back out of the F32 tensor
+// the loader made, which is the step that makes the canonical file's rows equal to the ordinary file's at all.
+static const char* engine_type(uint32_t t) {
+    switch (t) {
+        case T_F32: return "F32";
+        case T_F16: return "F16";
+        case T_BF16: return "BF16";
+        case T_Q8_0: return "Q8_0";
+        case T_Q8_1: return "Q8_1";
+        case T_Q4_0: return "Q4_0";
+        case T_Q2_0: return "Q2_0";
+        default: return "other";
+    }
+}
+
+static int mode_routerbf(const Gguf& g, const std::string& expect) {
+    int nl = 0;
+    for (const auto& kv : g.tensors()) {
+        int l = -1, n = 0;
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l + 1 > nl) nl = l + 1;
+    }
+    uint64_t h = 1469598103934665603ull, hv = 1469598103934665603ull;
+    std::vector<uint16_t> rows, built;
+    int nlay = 0, nten = 0, from_backup = 0, from_values = 0, fails = 0;
+    size_t bytes = 0, not_bf16_exact = 0, values_seen = 0;
+    std::map<uint32_t, int> stored;
+    for (int l = 0; l < nl; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const Tensor* gi = g.find(p + "ffn_gate_inp.weight");
+        const Tensor* gs = g.find(p + "ffn_gate_inp_shexp.weight");
+        if (!gi || !gs) continue;   // a layer without a router: not this model
+        conv::router_bf16_cat(*gi, *gs, g, rows);         // exactly the bytes a card's router_bf holds
+        conv::router_bf16_cat_values(*gi, *gs, built);    // the same rows, every code from the values
+        if (rows.size() != built.size()) {
+            ++fails;
+            std::printf("MISMATCH routerbf layer=%d: %zu rows against %zu built\n", l, rows.size(), built.size());
+        } else if (std::memcmp(rows.data(), built.data(), rows.size() * 2) != 0) {
+            ++fails;
+            size_t at = 0;
+            while (at < rows.size() && rows[at] == built[at]) ++at;
+            std::printf("MISMATCH routerbf layer=%d: the file's rows and the rows built from the values differ at code %zu "
+                        "(file %04x, built %04x)\n", l, at, rows[at], built[at]);
+        }
+        h = fnv(rows.data(), rows.size() * 2, h);
+        hv = fnv(built.data(), built.size() * 2, hv);
+        bytes += rows.size() * 2;
+        ++nlay;
+        nten += 2;
+        for (const Tensor* t : {gi, gs}) {
+            ++stored[t->type];
+            if (g.bf_backups().count(t->name)) ++from_backup;
+            else ++from_values;
+            // an F32 router that came out of a BF16 tensor holds those codes shifted left 16: its low 16 bits are 0.
+            // Values with low mantissa bits set are numbers bf16 cannot hold, so no bf16 file's rows can equal them.
+            if (t->type == T_F32)
+                for (size_t i = 0; i < (size_t) t->ne[0] * (size_t) t->ne[1] * (size_t) t->ne[2] * (size_t) t->ne[3]; ++i) {
+                    uint32_t w;
+                    std::memcpy(&w, t->data + i * 4, 4);
+                    ++values_seen;
+                    not_bf16_exact += (w & 0xffffu) ? 1 : 0;
+                }
+        }
+    }
+    std::string kinds;
+    for (const auto& kv : stored) kinds += std::string(" ") + engine_type(kv.first) + "=" + std::to_string(kv.second);
+    std::printf("ROUTERBF mode: layers=%d tensors=%d bf16_bytes=%zu (%.1f MiB) rows_from_backup=%d rows_from_values=%d digest=%016llx\n",
+                nlay, nten, bytes, bytes / 1e6, from_backup, from_values, (unsigned long long) h);
+    std::printf("ROUTERBF mode: the same rows built from the values the loader hands out: digest=%016llx equal=%d\n",
+                (unsigned long long) hv, hv == h ? 1 : 0);
+    // t->type is the type the *loader* hands out, and the ordinary file's BF16 routers are F32 by then: the backup
+    // count says what the file itself carried.
+    std::printf("ROUTERBF mode: the routers as the loader hands them out:%s; the file stored them as BF16 (a bf16 backup): "
+                "%d of %d; first shard %s\n", kinds.c_str(), from_backup, nten, g.shard_path(0).c_str());
+    std::printf("ROUTERBF mode: router values that are not bf16-exact (low 16 mantissa bits set): %zu of %zu\n",
+                not_bf16_exact, values_seen);
+    // --expect <hex>: the digest the other file printed. Equal digests are the claim: a card's router rows do not
+    // depend on whether the file stores them BF16 or F32. Unequal ones are reported here, not left to a diff of logs.
+    if (!expect.empty()) {
+        const unsigned long long want = std::strtoull(expect.c_str(), nullptr, 16);
+        const bool same = want == (unsigned long long) h;
+        std::printf("ROUTERBF mode: against --expect %016llx: %s\n", want, same ? "EQUAL" : "MISMATCH");
+        if (!same) ++fails;
+    }
+    return (fails == 0 && hv == h) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("usage: q20c <first-shard.gguf> --mode q8|plan|experts|pin [--limit N] [--tries N] [--layers a,b,c] "
-                    "[--card c] [--ncard n] [--experts-half] [--patterns all,none,sparse,rand] [--cards a,b,c]\n");
+        std::printf("usage: q20c <first-shard.gguf> --mode q8|plan|experts|pin|mapdma|routerbf [--limit N] [--tries N] [--layers a,b,c] "
+                    "[--card c] [--ncard n] [--experts-half] [--patterns all,none,sparse,rand] [--cards a,b,c] [--expect <hex>]\n");
         return 2;
     }
     const std::string path = argv[1];
     std::string mode = "q8";
     int limit = 0, tries = 6, card = 0, ncard = 4, experts_half = 0;
+    std::string expect;
     std::vector<int> layers{0, 1, 2, 13, 47};
     std::vector<std::string> patterns{"all", "none", "sparse", "rand"};
     std::vector<int> cards;
@@ -888,6 +990,7 @@ int main(int argc, char** argv) {
             else if (a == "--cards") {
                 for (const std::string& s : split_list(next("--cards"), ',')) cards.push_back(std::stoi(s));
             }
+            else if (a == "--expect") expect = next("--expect");
             else {
                 std::printf("unknown argument %s\n", a.c_str());
                 return 2;
@@ -916,6 +1019,7 @@ int main(int argc, char** argv) {
     }
     if (mode == "pin") return mode_pin(g, card, ncard, layers);
     if (mode == "mapdma") return mode_mapdma(g, layers, cards, ncard, experts_half, patterns);
+    if (mode == "routerbf") return mode_routerbf(g, expect);
     std::printf("unknown mode %s\n", mode.c_str());
     return 2;
 }

@@ -23,6 +23,7 @@ M=../../Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002
 ./q20c $M --mode experts  --layers 1,8,10,12,13,20,21,30,36 --card 0 --ncard 4
 ./q20c $M --mode experts  --layers 0,13,47 --card 3 --ncard 4
 ./q20c $M --mode pin      --layers 0,3,9,17,25,33,41,47 --card 2 --ncard 4
+./q20c $M --mode routerbf                                  # and the same on the canonical shard, --expect <digest>
 ```
 
 The model takes 48 layers x 512 experts, FF 640, four cards. Every mode prints `MISMATCH ...` with the exact byte offset
@@ -71,6 +72,28 @@ PIN mode: layers=48 buffers=2 (2.7 GiB, 2.7 GiB page-locked) pinned=1 direct_lay
           buffer_vs_file=1080/1080 windows=32/32 fails=0
 PIN mode: a 4-card load must print "fnx: FNX_LOAD_PIPE on: 156 of 192 card-layers ..."
 ```
+
+`--mode routerbf` - every layer's bf16 router rows (`LayerW::router_bf`: `k_router_route` reads them under the
+`FNX_RR_BF16` pin, the prefill converts them into its f16 router matrix), built by `conv::router_bf16_cat` in
+`engine/src/split/src/tensor_convert.hpp` - the same call the engine's loader makes, not a copy of it. The rows are
+hashed in layer order 0..47, and the mode hashes again with the loader's BF16 backup switched off
+(`conv::router_bf16_cat_values`): for a file that stores its routers BF16 that pins the file's own codes against the
+codes `fnx::f32_to_bf16` gets back out of the F32 tensor the loader made. It also counts router F32 words that are not
+bf16-exact (low mantissa bits set: values bf16 cannot hold), and `--expect <hex>` compares the digest with the other
+file's and exits non-zero.
+
+```
+ordinary shard:  bf16_bytes=126074880 (126.1 MiB) rows_from_backup=96 rows_from_values=0  digest=81fcc45fd34c786a
+                 the same rows built from the values: digest=81fcc45fd34c786a equal=1
+                 router values that are not bf16-exact: 0 of 63037440
+canon shard:     bf16_bytes=126074880 (126.1 MiB) rows_from_backup=0  rows_from_values=96 digest=2a5b0def0c3450a3
+                 --expect 81fcc45fd34c786a: MISMATCH
+```
+
+Equal digests would mean a card's router rows do not depend on whether the file stores them BF16 or F32; they do not
+match, because the canonical shard's router ranges hold other tensors' bytes (written to the wrong offsets by
+EXP-Q16-WT `tools/canon_gguf`: `copy_file_range` does not advance the output descriptor's position, and the converted
+tensors are written with `write()`). Details and the measured offsets in `docs/exp/canon_routerbf_2026-12-16.md`.
 
 39 = 48 layers minus the nine whose `ffn_down_exps` the loader repacks (1, 8, 10, 12, 13, 20, 21, 30, 36): their bytes are
 a malloc'd copy, not the group buffer's, so those layers keep the gather. That number, times the four cards, is what a

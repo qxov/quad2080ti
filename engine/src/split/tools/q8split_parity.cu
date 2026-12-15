@@ -1,6 +1,8 @@
 // The load-time split of a Q8_0 tensor into the split layout (src/kernels/kq8split.cu), checked byte for byte against
 // the host loop it replaced in the loader (Up::dense): the same 34-byte blocks in, the two answers' q and d compared as
 // bytes.  A permutation, so there is nothing to tolerate: one different byte is a bug in the kernel or in the slicing.
+// Each case compares three: the loader's old loop, load_pipe.hpp's q8_split_host (EXP-LOAD-WT's split, the same loop
+// before the upload instead of after it), and the card's kernel.
 //
 //   split_q8split_parity [MODEL.gguf [TENSOR]]        (exit 0: everything matched)
 //
@@ -23,6 +25,7 @@
 
 #include "../src/gguf.hpp"
 #include "../src/kernels.hpp"
+#include "../src/load_pipe.hpp"   // q8_split_host: the EXP-LOAD-WT split, the same loop before the upload instead of after it
 
 namespace {
 
@@ -58,6 +61,20 @@ size_t run_case(const char* what, const uint8_t* h, size_t nblk, size_t slice_by
     std::vector<int8_t> hq;
     std::vector<uint16_t> hd;
     host_split(h, nblk, hq, hd);
+
+    // EXP-LOAD-WT's split (load_pipe.hpp's q8_split_host) on the same bytes: it is that loop verbatim, run before the
+    // upload instead of after it, so it has to agree with the loop above and with the card, byte for byte
+    std::vector<int8_t> lq;
+    std::vector<uint16_t> ld;
+    fnx::q8_split_host(h, nblk * 34, lq, ld);
+    size_t host_vs_host = 0;
+    for (size_t i = 0; i < lq.size(); ++i) host_vs_host += (lq[i] != hq[i]);
+    for (size_t i = 0; i < ld.size(); ++i) host_vs_host += ((const uint8_t*) ld.data())[i] != ((const uint8_t*) hd.data())[i];
+    if (host_vs_host) {
+        g_failed = true;
+        std::printf("FAIL  %-12s nblk=%-8zu            %zu bytes of the host split before the upload differ from the loader's loop\n",
+                    what, nblk, host_vs_host);
+    }
 
     const size_t in = nblk * 34, oq = nblk * 32, od = nblk * 2;
     void *hs = nullptr, *dq = nullptr, *dd = nullptr;
@@ -95,10 +112,10 @@ size_t run_case(const char* what, const uint8_t* h, size_t nblk, size_t slice_by
         std::printf("FAIL  %-12s nblk=%-8zu slice=%-4zu MiB  %zu of %zu bytes differ: %c[%zu] host %s card %s\n", what, nblk,
                     slice_bytes / MIB, bad, checked, fwhat, fidx, hex(fwhat == 'q' ? hqb + fidx : hdb + fidx, show).c_str(),
                     hex(fwhat == 'q' ? gq.data() + fidx : gd.data() + fidx, show).c_str());
-        return checked;
+        return checked * 2;   // the same bytes twice: the loader's loop against load_pipe's split, and against the card
     }
     std::printf("ok    %-12s nblk=%-8zu slice=%-4zu MiB  %zu bytes\n", what, nblk, slice_bytes / MIB, checked);
-    return checked;
+    return checked * 2;
 }
 
 // the same over nblk blocks drawn from a fixed seed (splitmix64: a few lines, and the blocks are the same on every

@@ -1998,21 +1998,35 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     g.free_bf_backups();   // every card has its router's bf16 copy: the load-time backup is done
     // 1段目: madvise(MADV_DONTNEED) でプロセスのページテーブル(Mapped)からGGUF領域を切り離す
     // 2段目: PTEが外れた状態で posix_fadvise(POSIX_FADV_DONTNEED) を呼び、buff/cache からも即座に解放する
+    //
+    // FNX_KEEP_CACHE=1 skips both: the shards' pages stay in the page cache. The drop is today's behaviour and stays the
+    // default (it is what keeps a start's buff/cache honest on a box that runs one model at a time); on a box with RAM to
+    // spare it is also the reason the next start's first groups come off the disk. Nothing else changes either way, and
+    // FNX_LOAD_TRACE's phase 8 prints in both cases so a start says which one it did.
+    static const bool keep_cache = env_int("FNX_KEEP_CACHE", 0) != 0;
     const auto t_tail = std::chrono::steady_clock::now();   // FNX_LOAD_TRACE phase 8
-    for (int s = 0; s < g.shards(); ++s) {
-        advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
-        int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
-        if (fd >= 0) {
-            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            ::close(fd);
+    if (!keep_cache) {
+        for (int s = 0; s < g.shards(); ++s) {
+            advise_inner_pages((const char*) g.shard_base(s), g.shard_size(s), MADV_DONTNEED);
+            int fd = ::open(g.shard_path(s).c_str(), O_RDONLY);
+            if (fd >= 0) {
+                ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                ::close(fd);
+            }
         }
     }
     if (trace::on()) {
         size_t mapped_b = 0;
         for (int s = 0; s < g.shards(); ++s) mapped_b += g.shard_size(s);
-        FNX_TRACE(8, trace::ms_since(t_tail), "%d shard(s): MADV_DONTNEED on %.1f GiB of mapping, then POSIX_FADV_DONTNEED on "
-                  "the same files; from +%.0f to +%.0f ms of the process", g.shards(), (double) mapped_b / (1ULL << 30),
-                  trace::ms_since(trace::t0, t_tail), trace::ms_from_start());
+        if (keep_cache)
+            FNX_TRACE(8, trace::ms_since(t_tail), "%d shard(s), %.1f GiB of mapping KEPT: FNX_KEEP_CACHE=1, so no "
+                      "MADV_DONTNEED and no POSIX_FADV_DONTNEED - the file's pages stay in the page cache; from +%.0f to "
+                      "+%.0f ms of the process", g.shards(), (double) mapped_b / (1ULL << 30),
+                      trace::ms_since(trace::t0, t_tail), trace::ms_from_start());
+        else
+            FNX_TRACE(8, trace::ms_since(t_tail), "%d shard(s): MADV_DONTNEED on %.1f GiB of mapping, then POSIX_FADV_DONTNEED on "
+                      "the same files; from +%.0f to +%.0f ms of the process", g.shards(), (double) mapped_b / (1ULL << 30),
+                      trace::ms_since(trace::t0, t_tail), trace::ms_from_start());
     }
     // the disk rate only when the disk gave nearly all of it (tools/lab.sh estimates its next cold loads from it)
     const double disk = st.disk_bytes() / 1e9, cache = st.cache_bytes() / 1e9;

@@ -31,10 +31,10 @@
 set -u
 SCRIPT_NAME=ab_load_pipe
 R=/home/akuksov/projects/quad2080ti/tirex999
-CANON=$R/DEPTH-WT/build-pfpeer/src/split/strata-split-4
-CANON_MD5=d3f0be9ae28147c1ee9e937c2b6ce4c2
-PIPE=/tmp/fx/strata-split-4-load
-PIPE_MD5=d226344a36c20bfecf69852805e928d1
+CANON=$R/SHIP-ALL/arm-base/src/split/strata-split-4
+CANON_MD5=05531811fbf1e917cf8429353e838458  # the live ship-all prod exe, re-pinned 2026-12-15
+PIPE=$R/WT-Q8SPLIT/build/src/split/strata-split-4
+PIPE_MD5=361052664d7e7dc99c53fd18635c9899
 OUT=/tmp/fx/expload/ab_load_pipe_$(date +%Y%m%d_%H%M%S)
 : "${PASSES:=1}"
 
@@ -63,8 +63,10 @@ fi
 [ -r "$LOGITSPIN" ] || { echo "$SCRIPT_NAME: refusing: no logits pin at $LOGITSPIN"; exit 2; }
 echo "$SCRIPT_NAME: $(date '+%T') out=$OUT  canon $(md5of "$CANON")  arm $(md5of "$PIPE")"
 
+export CANON_MD5
+export TEXTPIN="$R/EXP-DQ-WT/scripts/exp/text_pin.sh"
+export WL_POST_ARM='bash $TEXTPIN; bash $LOGITSPIN'
 export WL_GREP='sfnx: loaded in|fnx: weights read in|FNX_LOAD_PIPE|\[DEBUG-FNX\]'
-export WL_POST_ARM="bash $LOGITSPIN"
 
 tags=(base pipe off)
 declare -A exe_of note_of extra_of

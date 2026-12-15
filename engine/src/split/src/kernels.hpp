@@ -50,6 +50,13 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+// the loader's split of a Q8_0 tensor that is already in VRAM (nblk blocks of 34 bytes: the f16 scale, then 32 int8
+// values) into that layout: q takes the nblk * 32 values, d the nblk scales, both buffers the caller has allocated.
+// Only the place of the bytes changes, so they end up as the loader's host loop made them (src/kernels/kq8split.cu)
+void q8_split(const void* src, int8_t* q, uint16_t* d, size_t nblk, void* st);
+// the same over slices of at most slice_bytes of the Q8_0 input (0: the whole tensor in one slice), each slice whole
+// blocks and 16-byte aligned
+void q8_split_slices(const void* src, int8_t* q, uint16_t* d, size_t nblk, size_t slice_bytes, void* st);
 // out[t][r] = W[r] . y[t] for t < n: weight block loaded once for all n rows (k_gemv_kq_m / vdot_multi)
 void kq_gemv_multi(uint32_t type, const void* w, size_t row_bytes, int nrows, int ncols, const void* y, int n, float* out,
                    int out_stride, void* st);

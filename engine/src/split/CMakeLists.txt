@@ -96,7 +96,7 @@ endif()
 # and the families compile in parallel
 set(_sp_kparts
     ${_sp}/src/kernels/kquant.cu ${_sp}/src/kernels/kdense.cu ${_sp}/src/kernels/kmoe.cu ${_sp}/src/kernels/khc.cu
-    ${_sp}/src/kernels/kgdn.cu ${_sp}/src/kernels/kattn.cu ${_sp}/src/kernels/kring.cu)
+    ${_sp}/src/kernels/kgdn.cu ${_sp}/src/kernels/kattn.cu ${_sp}/src/kernels/kring.cu ${_sp}/src/kernels/kq8split.cu)
 if(_fnx_hip)
   set_source_files_properties(${_sp_kparts} PROPERTIES LANGUAGE HIP)
 endif()
@@ -252,4 +252,19 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(split_fnx_run PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
     set_target_properties(split_fnx_run PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   endif()
+endif()
+
+# the load-time split of a dense Q8_0 tensor (src/kernels/kq8split.cu) against the host loop Up::dense used to run:
+# random 34-byte blocks (a fixed seed) and, with a GGUF on its command line, the real bytes of one of its dense
+# tensors; q and d compared byte for byte.  Needs a card and takes half a GiB of it at most, so it is built by name
+# (EXCLUDE_FROM_ALL) and run by hand beside the engine, never a ctest.
+if(NOT _fnx_hip)
+  list(GET STRATA_SPLIT_CARDS 0 _q8n)
+  add_executable(split_q8split_parity EXCLUDE_FROM_ALL ${_sp}/tools/q8split_parity.cu ${_sp}/src/kernels/kq8split.cu ${_sp}/src/gguf.cpp)
+  target_include_directories(split_q8split_parity PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
+  target_compile_definitions(split_q8split_parity PRIVATE FNX_NCARD=${_q8n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0)
+  target_compile_options(split_q8split_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  set_target_properties(split_q8split_parity PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
+  find_package(Threads REQUIRED)
+  target_link_libraries(split_q8split_parity PRIVATE Threads::Threads)
 endif()

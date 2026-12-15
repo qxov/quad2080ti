@@ -8,3 +8,4 @@
 #include "kernels/kgdn.cu"
 #include "kernels/kattn.cu"
 #include "kernels/kring.cu"
+#include "kernels/kq8split.cu"

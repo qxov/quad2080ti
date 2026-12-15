@@ -1,6 +1,7 @@
 #include "model.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
+#include "kernels.hpp"      // q8_split_slices: the load-time split of a dense Q8_0 tensor, done on the card
 #include "static_params.hpp"
 #include "expert_residency.hpp"
 #include "memlock.hpp"
@@ -300,14 +301,18 @@ struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
-    template <typename T> T* put(const void* host, size_t bytes) {
+    template <typename T> T* alloc(size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
         else ck(cudaMalloc(&d, bytes), "cudaMalloc");
         if (track) track->push_back(d);
-        ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
         c.bytes += bytes;
         return (T*) d;
+    }
+    template <typename T> T* put(const void* host, size_t bytes) {
+        T* d = alloc<T>(bytes);
+        ck(cudaMemcpy(d, host, bytes, cudaMemcpyDefault), "upload");
+        return d;
     }
     // a norm as the window reads it: exactly n floats. A tensor of another width would feed garbage rows silently;
     // the whole tensor must match, so extra rows fail too (the window never reads them)
@@ -493,25 +498,28 @@ struct Up {
         }
         return put<uint16_t>(h.data(), h.size() * 2);
     }
-    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are)
+    // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are). The move is a
+    // permutation of the block bytes, so the card makes of them what the host loop used to: the tensor stays where the
+    // upload put it, and q and d are written beside it. The old form brought the whole tensor back and sent the two
+    // halves out again: three crossings of the bus, and the split's CPU time, for bytes that only change place.
+    // The Q8_0 copy is freed once the split has read it, so the tensor costs its Q8_0 bytes and its split bytes at the
+    // same time while both exist; the split walks the copy in slices of FNX_Q8SPLIT_CHUNK_MIB (256) so that one launch
+    // holds a slice of it at a time.
     DW dense(DW w) {
         if (w.type != T_Q8_0) return w;
         const size_t bytes = (size_t) w.n_out * w.row_bytes, nblk = bytes / 34;
-        std::vector<uint8_t> h(bytes);
-        ck(cudaMemcpy(h.data(), w.p, bytes, cudaMemcpyDeviceToHost), "dense: download");
-        if (store) store->free_dev(c.dev, w.p, bytes);   // the upload just before: its room is used again
+        const long long mib = env_int("FNX_Q8SPLIT_CHUNK_MIB", 256);
+        if (mib < 0) throw std::runtime_error("FNX_Q8SPLIT_CHUNK_MIB: " + std::to_string(mib) + " is not a number of MiB");
+        const size_t slice = (size_t) mib << 20;   // 0: the whole tensor in one slice
+        w.s.q = alloc<int8_t>(nblk * 32);
+        w.s.d = alloc<uint16_t>(nblk * 2);
+        q8_split_slices(w.p, w.s.q, w.s.d, nblk, slice, nullptr);
+        ck(cudaStreamSynchronize((cudaStream_t) 0), "dense: split");   // cudaFree only after the split has read the copy
+        if (store) store->free_dev(c.dev, w.p, bytes);
         else ck(cudaFree(w.p), "dense: free");
         if (track) track->erase(std::remove(track->begin(), track->end(), (void*) w.p), track->end());   // not freed twice
         c.bytes -= bytes;
-        std::vector<int8_t> q(nblk * 32);
-        std::vector<uint16_t> d(nblk);
-        for (size_t b = 0; b < nblk; ++b) {
-            std::memcpy(&d[b], &h[b * 34], 2);
-            std::memcpy(&q[b * 32], &h[b * 34 + 2], 32);
-        }
         w.p = nullptr;
-        w.s.q = put<int8_t>(q.data(), q.size());
-        w.s.d = put<uint16_t>(d.data(), d.size() * 2);
         return w;
     }
     // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)

@@ -47,7 +47,9 @@ struct MtpQ2Geom {
 };
 
 inline constexpr MtpQ2Geom mtp_q2_geom(int H, int F, int NE) {
-    MtpQ2Geom g;
+    // nvcc 12.4 (edg) rejects an uninitialized local in a constexpr function; the zero fill is then
+    // overwritten by the twelve assignments below, so the value this returns is the same as before.
+    MtpQ2Geom g{};
     g.H = H;
     g.F = F;
     g.NE = NE;

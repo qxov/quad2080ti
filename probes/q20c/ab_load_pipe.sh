@@ -41,7 +41,7 @@ OUT=/tmp/fx/expload/ab_load_pipe_$(date +%Y%m%d_%H%M%S)
 # the window machinery (prod snapshot/restore, pre-flight, health waits) and the logits pin live with the
 # decode experiments; reuse them rather than inventing a second safety model
 . "$R/EXP-DQ-WT/scripts/exp/window_lib.sh"
-LOGITSPIN="$R/EXP-DQ-WT/scripts/exp/logits_pin.sh"
+export LOGITSPIN="$R/EXP-DQ-WT/scripts/exp/logits_pin.sh"   # exported: WL_POST_ARM runs in a child shell
 
 md5of() { [ -f "$1" ] && md5sum "$1" | cut -d' ' -f1 || echo MISSING; }
 

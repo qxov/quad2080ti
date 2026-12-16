@@ -600,7 +600,18 @@ struct Server {
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
-        e.warm_graphs();
+        if (fnx::Engine::warm_defer()) {
+            // FNX_WARM_DEFER=1: the prompt half of the warm-up stays here (cuBLAS takes its workspaces for the thread
+            // that first calls it, so this half belongs to the thread that serves), and the window graphs follow on a
+            // thread of their own once INFO/READY have gone out. warm_defer_start() claims the engine for that warm-up
+            // now, before READY, so the warm-up is the first thing ever to hold a lane: it resets lanes, and it may
+            // only do that to lanes no conversation is on. run() below takes the same gate around every unit of
+            // engine work, so warm-up and request are never inside the engine together, and a request line that
+            // arrives while the warm-up runs makes it stop after the pass it is in.
+            e.warm_prompt();
+            e.warm_defer_start();
+        } else
+            e.warm_graphs();
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -1140,10 +1151,17 @@ struct Server {
         std::string line;
         long seq = 0;
         for (;;) {
-            // requests first; the decoding slots' window when none is waiting
-            upkeep();
+            // requests first; the decoding slots' window when none is waiting. Every block here that touches the
+            // engine takes its gate (Engine::engine_guard): with FNX_WARM_DEFER=1 a warm-up may still be running, on
+            // its own thread, and the warm-up and this thread must never be in the engine at the same time - the
+            // engine's lanes, window tags and per-window page-locked buffers have no locks of their own, so this loop
+            // being the engine's only caller is what serialized requests until now, and the gate is that invariant
+            // written down. The gate is deliberately not held while in.next() waits for a line: that is the gap a
+            // deferred warm-up runs in.
+            { const fnx::Engine::Gate g = e.engine_guard(); upkeep(); }
             if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
                 if (in.closed()) return;
+                const fnx::Engine::Gate g = e.engine_guard();
                 decode_step();
                 continue;
             }
@@ -1172,11 +1190,12 @@ struct Server {
                 say(std::string("ERR ") + ex.what());
                 continue;
             }
-            if (batch) admit(r);
-            else solo(r);
+            // `true`: a live request wants the engine, so a warm-up that has not finished gives way at its next pass
+            if (batch) { const fnx::Engine::Gate g = e.engine_guard(true); admit(r); }
+            else { const fnx::Engine::Gate g = e.engine_guard(true); solo(r); }
             // FNX_ADMIT_INTERLEAVE=1 (default off): a request read takes the engine for 0.2-0.5 s even for a few tokens; the slots already decoding run one window between two
             // admissions instead of waiting for all of them (8 users that start together: the first ones decode while the last are read)
-            if (batch && interleave_ && any_decoding()) decode_step();
+            if (batch && interleave_ && any_decoding()) { const fnx::Engine::Gate g = e.engine_guard(); decode_step(); }
         }
     }
     const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
@@ -1308,8 +1327,11 @@ int main(int argc, char** argv) {
         const std::string lw_s = lw == 1 ? std::string() : " w" + std::to_string(lw);
         // FNX_LOAD_TRACE phase 15: everything above - the GGUF, the draft layer, the Engine, the lanes and the warm-up -
         // is what the "loaded in" line says as one number; then the phases this start never reached.
+        const std::string warm_part = fnx::Engine::warm_defer()
+                                          ? R"(, whose window graphs come after this line: read the "fnx: warm: deferred, finished in" line below it)"
+                                          : "";
         FNX_TRACE(15, fnx::trace::ms_from_start(), "process start to this line: model, draft layer, Engine, %d lane(s) and the "
-                  "warm-up; %d cards; this is the wall a restart costs before INFO/READY", a.batch, fnx::NCARD);
+                  "warm-up%s; %d cards; this is the wall a restart costs before INFO/READY", a.batch, warm_part.c_str(), fnx::NCARD);
         fnx::trace::report_missing();
         std::fprintf(stderr,
                      "sfnx: loaded in %.1f s, context %d, MTP K=%d, lookup %d%s, %d slot(s); %d cards, sums between them %s; K/V pool "
@@ -1327,6 +1349,24 @@ int main(int argc, char** argv) {
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
+        // FNX_WARM_DEFER=1: the warm-up's window graphs come behind READY, on their own thread. Saying READY here is
+        // honest: warm_prompt() already put up the prompt path and every lane's rotary table, so the engine can take a
+        // request now - the window graphs it has not captured come on first sight, as they do in a start with no
+        // warm-up at all. The thread is detached on purpose: this process leaves through _Exit(), which ends the thread
+        // wherever it is (the stdin reader below works the same way), and warm_defer_stop() asks the warm-up to stop
+        // asking for GPU work once the serve loop is done. A throw out of the warm-up ends the process the way one
+        // ends it today - fail(): the ERR line, "sfnx: failed:", _Exit(1) - because its state after a failed warm-up
+        // is unknown, and warm_windows_deferred() leaves the gate held on that path so no request starts meanwhile.
+        if (fnx::Engine::warm_defer()) {
+            std::thread warm([&] {
+                try {
+                    e->warm_windows_deferred();
+                } catch (const std::exception& ex) {
+                    fail(ex);
+                }
+            });
+            warm.detach();
+        }
         std::thread reader([&] { in.run(); });
         reader.detach();
         try {
@@ -1334,6 +1374,7 @@ int main(int argc, char** argv) {
         } catch (const std::exception& ex) {
             fail(ex);
         }
+        e->warm_defer_stop();
     } catch (const std::exception& ex) {
         fail(ex);
     }

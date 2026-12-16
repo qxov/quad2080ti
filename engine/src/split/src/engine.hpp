@@ -1,10 +1,13 @@
 // fnx engine: runs windows of up to MAXT token rows through the model on all the cards (NCARD) at once.
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -141,6 +144,48 @@ public:
     // the prompt path's buffers and every lane's rotary table:
     // their memory taken at start, not when a request first needs one. Every lane is left empty
     void warm_graphs();
+    // FNX_WARM_DEFER=1: the same warm-up in the two halves a serve process can put apart, so it says READY when the
+    // weights are on the cards and lets the warm-up catch up afterwards. warm_prompt() is phase 12 (the prompt path's
+    // read and every lane's rotary table) and stays on the thread that starts the Engine: cuBLAS takes its workspaces
+    // for the thread that first calls it, and prefill.cu's handle has no cublasSetWorkspace, so warming on another
+    // thread would make a second set of them in VRAM. warm_windows() is phases 13 and 14 (the window graphs: no cuBLAS
+    // in them) and may run later, on a thread of its own, under engine_guard().
+    //
+    // Why a gate at all: the engine has exactly one caller in it at a time by design - its lanes (cur_, pos_,
+    // history_), its window tags, its per-window page-locked buffers (h_) and its graph slots have no locks of their
+    // own, and the serve loop (tools/sfnx.cpp's Server::run()) has always been the only thread calling it: every
+    // window, prompt read, park and reload is on that thread, while the stdin thread only sets the STOP flags that
+    // thread polls. engine_guard() turns that invariant into a lock, so the warm-up thread and the request path are
+    // never inside the engine together, and nothing else in the engine had to change.
+    //
+    // One more thing the warm-up needs: its first act is to reset lane 0 and its last to reset every lane, so it may
+    // only touch lanes no conversation has used yet. warm_defer_start() claims the gate before the process says READY,
+    // which makes the warm-up the first thing ever in the engine; a request line that arrives while it runs makes it
+    // stop after the pass it is in (its lanes are left empty either way, and the windows it did not reach capture on
+    // first sight, exactly as they do in a start with no warm-up at all).
+    static bool warm_defer();
+    void warm_prompt();
+    void warm_windows();
+    // warm_windows() with the gate taken and the "fnx: warm: deferred, finished in <ms>" line. It does not catch what
+    // warm_windows() throws: a failed warm-up leaves the engine's state unknown, and the process ends the same way a
+    // failed warm-up ends it today (sfnx's fail()); the gate is deliberately left held on that path.
+    void warm_windows_deferred();
+    void warm_defer_start();   // claim the gate for a warm-up that has not begun yet
+    void warm_defer_stop();    // the serve loop is leaving: the warm-up stops after its current pass
+    // One unit of engine work (a request, one decoding window, the upkeep pass) with no one else in the engine.
+    // `request`: a live request wants the engine now, so a warm-up that has not finished gives way to it.
+    class Gate {
+      public:
+        Gate(Engine& e, bool request) : e_(e), l_(e_.eng_mu_) {
+            if (request) e_.warm_abort_.store(true);
+            e_.eng_cv_.wait(l_, [&] { return !e_.warm_claimed_ && !e_.warm_running_; });
+        }
+
+      private:
+        Engine& e_;
+        std::unique_lock<std::mutex> l_;
+    };
+    Gate engine_guard(bool request = false) { return Gate(*this, request); }
     bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
     double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
     std::vector<long> free_vram_mib() const;   // per card
@@ -351,6 +396,16 @@ private:
     bool lazy_capture(const std::vector<int>& key);
     bool warming_ = false;
     std::map<std::vector<int>, int> seen_;
+    // FNX_WARM_DEFER: the single-caller gate (engine_guard()) and the deferred warm-up's state. warm_claimed_ says a
+    // warm-up has been promised and has not had its turn: while it is set no request goes into the engine, which is
+    // what keeps the warm-up ahead of every conversation. warm_running_ says it is in there now. warm_abort_ asks it
+    // to stop after the pass it is in (a live request, or the serve loop leaving); read without the lock, since the
+    // warm-up holds no lock while it works, only the exclusive right to be the one caller.
+    std::mutex eng_mu_;
+    std::condition_variable eng_cv_;
+    bool warm_claimed_ = false, warm_running_ = false;
+    std::atomic<bool> warm_abort_{false};
+    int warm_was_lane_ = 0;   // the lane current when warm_prompt() began: warm_windows() puts it back
     int last_kind_ = 0;
     void enqueue(int T, bool dumps);
     void enqueue_batch(const std::vector<int>& lanes);   // step()'s window: one row per lane

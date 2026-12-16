@@ -341,17 +341,46 @@ void Engine::batch_graph_stash(int T) {
     }
 }
 
+// FNX_WARM_DEFER=1: the switch, read once for the process. Like FNX_LOAD_TRACE it is a measurement / roll-out switch,
+// so it stays out of static_params.hpp's pins: an arm that wants it passes it in its own environment.
+bool Engine::warm_defer() {
+    static const bool on = env_flag("FNX_WARM_DEFER");
+    return on;
+}
+
+// Claim the gate for a warm-up that has not started: from here no request may enter the engine until the warm-up has
+// had its turn. The serve process calls this before it says READY, so the warm-up is the first thing that ever holds
+// a lane - which is what makes its resets safe (a warm-up may not touch a lane a conversation is on).
+void Engine::warm_defer_start() {
+    std::lock_guard<std::mutex> l(eng_mu_);
+    warm_claimed_ = true;
+}
+
+// The serve loop is leaving: the warm-up stops after the pass it is in. It is not joined: the process ends with
+// _Exit() either way (sfnx never runs its destructors), and the same is already true of its stdin reader thread.
+void Engine::warm_defer_stop() {
+    warm_abort_.store(true);
+}
+
+// The whole warm-up, both halves in the standing order.
 void Engine::warm_graphs() {
-    const int was = cur_;
+    warm_prompt();
+    warm_windows();
+}
+
+// FNX_LOAD_TRACE phase 12: the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary
+// table. This half stays on the thread that starts the Engine even with FNX_WARM_DEFER=1: cuBLAS takes its workspace
+// for the thread that first calls it and Pf's handle (prefill.cu) has no cublasSetWorkspace, so running the prompt
+// path on a second thread would leave a second set of them in VRAM for no gain.
+void Engine::warm_prompt() {
+    warm_was_lane_ = cur_;
     warming_ = true;
-    std::vector<int> lanes;
-    for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
     const int tok = 248045;   // any token: every lane is reset after
     use_lane(0);
     reset();
-    // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
     // FNX_LOAD_TRACE phases 12..14: the warm-up in three parts - the prompt path, the verify windows, and the draft
-    // layer's and step()'s windows (with the batched precapture when FNX_PRECAP keeps layouts).
+    // layer's and step()'s windows (with the batched precapture when FNX_PRECAP keeps layouts). 12 is here, 13 and 14
+    // are in warm_windows(); with FNX_WARM_DEFER=1 those run after the process has said READY.
     const auto t_pre = std::chrono::steady_clock::now();
     std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
     prefill(std::vector<int>(1100, tok), tok);
@@ -365,10 +394,25 @@ void Engine::warm_graphs() {
     FNX_TRACE(12, trace::ms_since(t_pre), "the prompt path read 1100 tokens on every card (its ring chunks and cuBLAS's workspaces "
               "made), the lane reset, the lanes' rotary tables; from +%.0f to +%.0f ms of the process",
               trace::ms_since(trace::t0, t_pre), trace::ms_from_start());
+}
+
+// FNX_LOAD_TRACE phases 13 and 14: the window graphs (no cuBLAS in them), and every lane reset at the end. The passes
+// run in the same order as they always did; with FNX_WARM_DEFER=1 a warm-up that is still running stops between two of
+// them when a live request wants the engine, and the windows it did not reach capture on first sight.
+void Engine::warm_windows() {
+    bool skipped = false;   // a pass this warm-up did not run because the engine was wanted elsewhere
+    std::vector<int> lanes;
+    for (int i = 0; i < (int) lanes_.size(); ++i) lanes.push_back(i);
+    const int tok = 248045;
+    // warm_prompt() left the engine on lane 0 with every lane empty, and engine_guard() has kept every other thread out
+    // of the engine until here. use_lane() says so if that stopped being true (it throws while a window stands
+    // uncommitted) instead of warming a lane a conversation is on.
+    use_lane(0);
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
     const auto t_ver = std::chrono::steady_clock::now();
     const int warm_max_t = (int) env_int("FNX_WARM_MAXT", 4);
     for (int T = 1; T <= warm_max_t; ++T) {
+        if (warm_abort_.load()) { skipped = true; break; }
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
@@ -377,9 +421,14 @@ void Engine::warm_graphs() {
               "first sight; from +%.0f to +%.0f ms of the process", warm_max_t, trace::ms_since(trace::t0, t_ver), trace::ms_from_start());
     const auto t_dr = std::chrono::steady_clock::now();
     if (mtp_ && stat::drafter().spec_drafts > 0)
-        for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
-    for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
+        for (int T = 1; T <= warm_max_t; ++T) {
+            if (warm_abort_.load()) { skipped = true; break; }
+            draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+        }
+    for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n) {
+        if (warm_abort_.load()) { skipped = true; break; }
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
+    }
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly
     if (batch_drafts() != BatchDrafts::off && precap()) {
@@ -391,6 +440,7 @@ void Engine::warm_graphs() {
         std::fprintf(stderr, "fnx: warm: precapture of the uniform batched windows ...\n");
         for (int n = 1; n <= (int) lanes.size(); ++n)
             for (int k = 1; n * k <= MAXT; ++k) {
+                if (warm_abort_.load()) { skipped = true; break; }
                 if (n == 1 && k == 1) continue;   // the one-row window is step()'s, warmed above
                 const std::vector<int> ids(lanes.begin(), lanes.begin() + n), counts((size_t) n, k);
                 verify_rows(ids, counts, std::vector<int>((size_t) (n * k), tok));
@@ -404,12 +454,15 @@ void Engine::warm_graphs() {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     } else if (batch_drafts() != BatchDrafts::off)
         for (int T = 2; T <= MAXT; ++T) {
+            if (warm_abort_.load()) { skipped = true; break; }
             const int n = std::min((int) lanes.size(), T);
             std::vector<int> counts((size_t) n, T / n);
             for (int i = 0; i < T % n; ++i) ++counts[(size_t) i];
             verify_rows(std::vector<int>(lanes.begin(), lanes.begin() + n), counts, std::vector<int>((size_t) T, tok));
             commit_rows(std::vector<int>((size_t) n, 1));
         }
+    // Every lane ends empty, whether the warm-up ran all of its passes or gave way part way: that is what makes an
+    // abandoned warm-up safe, because the gate kept every conversation out of these lanes until now.
     for (int i : lanes) {
         use_lane(i);
         reset();
@@ -419,8 +472,31 @@ void Engine::warm_graphs() {
               batch_drafts() != BatchDrafts::off ? (precap() ? "with FNX_PRECAP's precapture" : "one layout each, captured on sight")
                                                  : "no batched drafts",
               trace::ms_since(trace::t0, t_dr), trace::ms_from_start());
-    use_lane(was);
+    if (skipped)
+        std::fprintf(stderr, "fnx: warm: the deferred warm-up gave way to a live request; the windows it did not reach "
+                             "capture on first sight\n");
+    use_lane(warm_was_lane_);
     warming_ = false;
+}
+
+// The deferred warm-up as its thread runs it: the gate is held from here to the end of the warm-up, so a request and
+// the warm-up are never inside the engine together, and warm_defer_start() has already made this the first thing to
+// hold a lane. A throw is not caught and the gate is not released on that path: what warm_graphs() leaving the engine
+// in an unknown state means today is unchanged - the process ends with its reason (tools/sfnx.cpp's fail()), and no
+// request starts on an engine whose warm-up failed.
+void Engine::warm_windows_deferred() {
+    {
+        std::lock_guard<std::mutex> l(eng_mu_);
+        warm_claimed_ = false;
+        warm_running_ = true;
+    }
+    const auto t_w = std::chrono::steady_clock::now();
+    warm_windows();
+    std::fprintf(stderr, "fnx: warm: deferred, finished in %.0f ms\n", trace::ms_since(t_w));
+    std::fflush(stderr);
+    std::lock_guard<std::mutex> l(eng_mu_);
+    warm_running_ = false;
+    eng_cv_.notify_all();
 }
 
 std::vector<long> Engine::free_vram_mib() const {

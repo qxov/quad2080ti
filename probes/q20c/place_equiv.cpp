@@ -230,6 +230,290 @@ static void pipe_place(int nexp, const SlotPlan& plan, int experts_half, const G
     }
 }
 
+// ------------------------------------------------------------------ mode mapdma
+static const uint8_t* file_bytes(const Gguf& g, const Tensor& t);   // defined with the pin section below
+
+// The mapdma plan is the v1 GPU plan expressed without CUDA: for each card-layer it lists every copy the loader will
+// issue (gate, up, and one strided down operation), the file offset the bytes come from, the destination slot or swap
+// block, and the length.  The destination bytes are applied from the Gguf mapping and compared with the existing pipe
+// path.  Coverage is checked independently, so a skipped expert slot or a byte written outside the expert block fails
+// even if the final byte pattern happens to be equal by accident.
+
+struct MapOp {
+    std::string name;
+    int shard = -1;
+    uint64_t src = 0;       // byte offset in that shard's mapping
+    size_t len = 0;         // bytes in one row
+    int h = 1;              // 1 for gate/up, gd.n_out for down
+    uint64_t src_pitch = 0; // source row stride; len for a contiguous op
+    bool host = false;      // false: VRAM pool offset, true: this layer's host swap block
+    long long dst = -1;     // offset in pool, or offset in swap block
+};
+
+struct MapPlan {
+    std::vector<MapOp> ops;
+    std::vector<long long> hg, hd;
+    size_t pool_bytes = 0;
+    size_t swp_bytes = 0;
+    size_t bytes_planned = 0;
+};
+
+static bool build_map_plan(const Gguf& g, int nexp, const SlotPlan& plan, int experts_half, const GuGeo& gg, const DnGeo& gd,
+                           const Tensor& fg, const Tensor& fu, const Tensor& fd, size_t dn_off, size_t slot_bytes,
+                           MapPlan& mp, std::string& why) {
+    const size_t exp_b = gg.stride + gd.stride;
+    mp.pool_bytes = (size_t) nexp * slot_bytes;
+    mp.swp_bytes = (size_t) plan.need_host * exp_b;
+    mp.hg.assign((size_t) nexp, -1);
+    mp.hd.assign((size_t) nexp, -1);
+    mp.bytes_planned = 0;
+
+    auto add_contig = [&](const Tensor& t, const uint8_t* src, size_t len, bool host, long long dst) -> bool {
+        const uint8_t* f = file_bytes(g, t);
+        if (!f || len == 0 || dst < 0) {
+            why = t.name + ": source or destination is outside the mapping plan";
+            return false;
+        }
+        if (src < f || src + len > f + t.nbytes) {
+            why = t.name + ": source range is outside the tensor";
+            return false;
+        }
+        const size_t dbytes = host ? mp.swp_bytes : mp.pool_bytes;
+        if ((size_t) dst + len > dbytes) {
+            why = t.name + ": destination range is outside its buffer";
+            return false;
+        }
+        mp.ops.push_back(MapOp{t.name, t.shard, (uint64_t) (src - g.shard_base(t.shard)), len, 1, len, host, dst});
+        mp.bytes_planned += len;
+        return true;
+    };
+    auto add_strided = [&](const Tensor& t, const uint8_t* src, size_t len, int h, uint64_t src_pitch, bool host, long long dst) -> bool {
+        const uint8_t* f = file_bytes(g, t);
+        const size_t total = len * (size_t) h;
+        if (!f || h <= 0 || dst < 0) {
+            why = t.name + ": strided source or destination is outside the mapping plan";
+            return false;
+        }
+        if (src < f || src + (size_t) (h - 1) * src_pitch + len > f + t.nbytes) {
+            why = t.name + ": strided source range is outside the tensor";
+            return false;
+        }
+        const size_t dbytes = host ? mp.swp_bytes : mp.pool_bytes;
+        if ((size_t) dst + total > dbytes) {
+            why = t.name + ": strided destination range is outside its buffer";
+            return false;
+        }
+        mp.ops.push_back(MapOp{t.name, t.shard, (uint64_t) (src - g.shard_base(t.shard)), len, h, src_pitch, host, dst});
+        mp.bytes_planned += total;
+        return true;
+    };
+
+    for (int e = 0; e < nexp; ++e) {
+        const size_t pe = experts_half ? (size_t) (e >> 1) : (size_t) e;
+        if (plan.slot[e] >= 0) {
+            const long long at = (long long) ((size_t) plan.slot[e] * slot_bytes);
+            if (!add_contig(fg, gu_window_a(gg, fg, pe), gg.half, false, at)) return false;
+            if (!add_contig(fu, gu_window_b(gg, fu, pe), gg.half, false, at + (long long) gg.half)) return false;
+            if (!add_strided(fd, dn_window(gd, fd, pe), gd.row_bytes, gd.n_out, gd.src_row, false,
+                             at + (long long) dn_off)) return false;
+        }
+        if (plan.swap[e] >= 0) {
+            const long long dst_h = (long long) ((size_t) plan.swap[e] * exp_b);
+            if (!add_contig(fg, gu_window_a(gg, fg, pe), gg.half, true, dst_h)) return false;
+            if (!add_contig(fu, gu_window_b(gg, fu, pe), gg.half, true, dst_h + (long long) gg.half)) return false;
+            if (!add_strided(fd, dn_window(gd, fd, pe), gd.row_bytes, gd.n_out, gd.src_row, true,
+                             dst_h + (long long) gg.stride)) return false;
+            mp.hg[(size_t) e] = tag_swap((size_t) dst_h);
+            mp.hd[(size_t) e] = tag_swap((size_t) (dst_h + gg.stride));
+        } else if (plan.slot[e] >= 0) {
+            const long long at = (long long) ((size_t) plan.slot[e] * slot_bytes);
+            mp.hg[(size_t) e] = at;
+            mp.hd[(size_t) e] = at + (long long) dn_off;
+        }
+    }
+    return true;
+}
+
+static bool apply_map_plan(const Gguf& g, const MapPlan& mp, std::vector<uint8_t>& pool, std::vector<uint8_t>& swp,
+                           std::vector<char>& cover, std::string& why) {
+    if (pool.size() != mp.pool_bytes || swp.size() != mp.swp_bytes) {
+        why = "destination buffers do not match the plan";
+        return false;
+    }
+    cover.assign(pool.size() + swp.size(), 0);
+    for (const MapOp& op : mp.ops) {
+        if (op.shard < 0 || op.shard >= g.shards()) {
+            why = op.name + ": bad shard " + std::to_string(op.shard);
+            return false;
+        }
+        const uint8_t* base = g.shard_base(op.shard);
+        const size_t avail = g.shard_size(op.shard);
+        if (!base) {
+            why = op.name + ": shard base is null";
+            return false;
+        }
+        const size_t src_total = op.src + (size_t) (op.h - 1) * op.src_pitch + op.len;
+        if (op.src > avail || src_total > avail) {
+            why = op.name + ": source range is outside the shard (" + std::to_string(src_total) + " > " +
+                  std::to_string(avail) + ")";
+            return false;
+        }
+        const uint8_t* src = base + op.src;
+        uint8_t* dst = op.host ? swp.data() + (size_t) op.dst : pool.data() + (size_t) op.dst;
+        const size_t dbytes = op.host ? mp.swp_bytes : mp.pool_bytes;
+        if ((size_t) op.dst > dbytes || (size_t) op.dst + op.len * (size_t) op.h > dbytes) {
+            why = op.name + ": destination range is outside the buffer";
+            return false;
+        }
+        const size_t cover_off = op.host ? pool.size() + (size_t) op.dst : (size_t) op.dst;
+        if (cover_off + op.len * (size_t) op.h > cover.size()) {
+            why = op.name + ": coverage range is outside the coverage map";
+            return false;
+        }
+        std::fill(cover.begin() + cover_off, cover.begin() + cover_off + op.len * (size_t) op.h, (char) 1);
+        if (op.h == 1) {
+            std::memcpy(dst, src, op.len);
+        } else {
+            for (int r = 0; r < op.h; ++r)
+                std::memcpy(dst + (size_t) r * op.len, src + (size_t) r * op.src_pitch, op.len);
+        }
+    }
+    return true;
+}
+
+static int mode_mapdma(const Gguf& g, const std::vector<int>& layers, const std::vector<int>& cards, int ncard,
+                       int experts_half, const std::vector<std::string>& patterns) {
+    int cases = 0, bytes_same = 0, slot_same = 0, coverage_same = 0, fails = 0;
+    for (const int l : layers) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        const Tensor& tg = g.t(b + "ffn_gate_exps.weight");
+        const Tensor& tu = g.t(b + "ffn_up_exps.weight");
+        const Tensor& tdn = g.t(b + "ffn_down_exps.weight");
+        const int nexp = (int) tg.ne[2];
+        for (const int card : cards) {
+            const int r0 = ff_lo(ncard, card, (int) tg.ne[1]), r1 = ff_hi(ncard, card, (int) tg.ne[1]);
+            const GuGeo gg = gu_geo(tg, tu, r0, r1);
+            const DnGeo gd = dn_geo(tdn, r0 / 32, r1 / 32);
+            const size_t exp_b = gg.stride + gd.stride;
+            std::vector<std::vector<char>> res((size_t) l + 1, std::vector<char>((size_t) nexp, 1));
+            unsigned seed = 7777 + (unsigned) card * 13 + (unsigned) l;
+            for (const std::string& pat : patterns) {
+                for (int e = 0; e < nexp; ++e) {
+                    const char v = pat == "all"      ? (char) 1
+                                   : pat == "none"   ? (char) 0
+                                   : pat == "sparse" ? (char) (e % 3 == 0)
+                                                     : (char) (((seed = seed * 1103515245u + 12345u) >> 16) % 100 < 88);
+                    for (size_t ll = 0; ll < res.size(); ++ll) res[ll][(size_t) e] = v;
+                }
+                for (const int swap_slots : {64, 0, nexp}) {
+                    // The loader's mapdma path uses dn_off = gu_stride and no gap.  Gap 0 is the production shape;
+                    // gap 64 is also run here because coverage is a destination property, not a source property.
+                    for (const int gap : {0, 64}) {
+                        const size_t dn_off = gg.stride + (size_t) gap, slot_bytes = gg.stride + gd.stride + (size_t) gap * 2;
+                        const SlotPlan plan = layer_slot_plan(res, l, 0, nexp, swap_slots, nexp);
+
+                        const Tensor* fg = file_mapped_tensor(g, tg.name);
+                        const Tensor* fu = file_mapped_tensor(g, tu.name);
+                        const Tensor* fd = file_mapped_tensor(g, tdn.name);
+                        if (!fg || !fu || !fd) {
+                            std::printf("MAPDMA layer %2d card %d pat=%-6s swap=%3d gap=%d: not a mapping case: %s%s%s "
+                                        "(the loader falls back to FNX_LOAD_PIPE's gathered path for this layer)\n",
+                                        l, card, pat.c_str(), swap_slots, gap,
+                                        fg ? "" : "gate ", fu ? "" : "up ", fd ? "" : "down ");
+                            continue;
+                        }
+                        ++cases;
+                        MapPlan mp;
+                        std::string why;
+                        if (!build_map_plan(g, nexp, plan, experts_half, gg, gd, *fg, *fu, *fd, dn_off, slot_bytes, mp, why)) {
+                            ++fails;
+                            std::printf("MAPDMA FAIL layer=%d card=%d pat=%s swap=%d gap=%d: %s\n", l, card, pat.c_str(),
+                                        swap_slots, gap, why.c_str());
+                            continue;
+                        }
+
+                        std::vector<uint8_t> map_pool(mp.pool_bytes, 0xa5), map_swp(mp.swp_bytes, 0x5c), pipe_pool(mp.pool_bytes, 0xa5), pipe_swp;
+                        std::vector<char> cover, exp(mp.pool_bytes + mp.swp_bytes, 0);
+                        std::vector<long long> phg, phd;
+                        pipe_place(nexp, plan, experts_half, gg, gd, tg, tu, tdn, dn_off, slot_bytes, pipe_pool, pipe_swp, phg, phd);
+                        if (pipe_swp.size() != mp.swp_bytes) {
+                            ++fails;
+                            std::printf("MAPDMA FAIL layer=%d card=%d pat=%s swap=%d gap=%d: swap size pipe=%zu map=%zu\n",
+                                        l, card, pat.c_str(), swap_slots, gap, pipe_swp.size(), mp.swp_bytes);
+                            continue;
+                        }
+                        if (!apply_map_plan(g, mp, map_pool, map_swp, cover, why)) {
+                            ++fails;
+                            std::printf("MAPDMA FAIL layer=%d card=%d pat=%s swap=%d gap=%d: %s\n", l, card, pat.c_str(),
+                                        swap_slots, gap, why.c_str());
+                            continue;
+                        }
+
+                        // expected coverage: exactly the destination blocks the slot plan says exist.
+                        auto mark = [&](size_t abs, size_t len) -> bool {
+                            if (abs > exp.size() || abs + len > exp.size()) return false;
+                            std::fill(exp.begin() + abs, exp.begin() + abs + len, (char) 1);
+                            return true;
+                        };
+                        bool cov = true;
+                        size_t expected_bytes = 0;
+                        for (int e = 0; e < nexp; ++e) {
+                            if (plan.slot[e] >= 0) {
+                                const size_t at = (size_t) plan.slot[e] * slot_bytes;
+                                cov = mark(at, gg.half) && cov;
+                                cov = mark(at + gg.half, gg.half) && cov;
+                                cov = mark(at + dn_off, gd.stride) && cov;
+                                expected_bytes += exp_b;
+                            }
+                            if (plan.swap[e] >= 0) {
+                                const size_t at = mp.pool_bytes + (size_t) plan.swap[e] * exp_b;
+                                cov = mark(at, gg.stride) && cov;
+                                cov = mark(at + gg.stride, gd.stride) && cov;
+                                expected_bytes += exp_b;
+                            }
+                        }
+                        size_t cover_count = 0;
+                        for (char c : cover) cover_count += (c != 0);
+
+                        size_t b1 = 0, b2 = 0;
+                        const bool pool_eq = cmp_buf(map_pool, pipe_pool, b1), swp_eq = cmp_buf(map_swp, pipe_swp, b2);
+                        if (pool_eq && swp_eq) ++bytes_same;
+                        else {
+                            std::printf("MAPDMA BYTE MISMATCH layer=%d card=%d pat=%s swap=%d gap=%d", l, card, pat.c_str(),
+                                        swap_slots, gap);
+                            if (!pool_eq && (b1 < map_pool.size() && b1 < pipe_pool.size()))
+                                std::printf(" pool@%zu map=%02x pipe=%02x", b1, map_pool[b1], pipe_pool[b1]);
+                            if (!swp_eq && (b2 < map_swp.size() && b2 < pipe_swp.size()))
+                                std::printf(" swap@%zu map=%02x pipe=%02x", b2, map_swp[b2], pipe_swp[b2]);
+                            std::printf("\n");
+                            ++fails;
+                        }
+                        if (mp.hg == phg && mp.hd == phd) ++slot_same;
+                        else {
+                            std::printf("MAPDMA SLOT MISMATCH layer=%d card=%d pat=%s swap=%d gap=%d\n", l, card, pat.c_str(),
+                                        swap_slots, gap);
+                            ++fails;
+                        }
+                        if (cov && cover == exp && mp.bytes_planned == expected_bytes && cover_count == expected_bytes)
+                            ++coverage_same;
+                        else {
+                            size_t diff = 0;
+                            while (diff < cover.size() && cover[diff] == exp[diff]) ++diff;
+                            std::printf("MAPDMA COVERAGE MISMATCH layer=%d card=%d pat=%s swap=%d gap=%d plan_bytes=%zu expected=%zu cover=%zu diff@%zu\n",
+                                        l, card, pat.c_str(), swap_slots, gap, mp.bytes_planned, expected_bytes, cover_count, diff);
+                            ++fails;
+                        }
+                    }
+                }
+            }
+            std::printf("MAPDMA layer %2d card %d: ff[%d,%d) gu_stride=%zu dn_stride=%zu half=%zu src_row=%zu\n",
+                        l, card, r0, r1, gg.stride, gd.stride, gg.half, gd.src_row);
+        }
+    }
+    std::printf("MAPDMA mode: cases=%d bytes-equal=%d slot-equal=%d coverage-equal=%d\n", cases, bytes_same, slot_same, coverage_same);
+    return (cases == bytes_same && cases == slot_same && cases == coverage_same && fails == 0) ? 0 : 1;
+}
+
 // ------------------------------------------------------------------ the modes
 static std::vector<std::string> split_list(const std::string& s, char sep) {
     std::vector<std::string> out;
@@ -574,7 +858,7 @@ static int mode_pin(const Gguf& g, int card, int ncard, const std::vector<int>& 
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: q20c <first-shard.gguf> --mode q8|plan|experts|pin [--limit N] [--tries N] [--layers a,b,c] "
-                    "[--card c] [--ncard n] [--experts-half] [--patterns all,none,sparse,rand]\n");
+                    "[--card c] [--ncard n] [--experts-half] [--patterns all,none,sparse,rand] [--cards a,b,c]\n");
         return 2;
     }
     const std::string path = argv[1];
@@ -582,6 +866,8 @@ int main(int argc, char** argv) {
     int limit = 0, tries = 6, card = 0, ncard = 4, experts_half = 0;
     std::vector<int> layers{0, 1, 2, 13, 47};
     std::vector<std::string> patterns{"all", "none", "sparse", "rand"};
+    std::vector<int> cards;
+    bool card_given = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) {
@@ -595,10 +881,13 @@ int main(int argc, char** argv) {
             else if (a == "--layers") {
                 layers.clear();
                 for (const std::string& s : split_list(next("--layers"), ',')) layers.push_back(std::stoi(s));
-            } else if (a == "--card") card = std::stoi(next("--card"));
+            } else if (a == "--card") { card = std::stoi(next("--card")); card_given = true; }
             else if (a == "--ncard") ncard = std::stoi(next("--ncard"));
             else if (a == "--experts-half") experts_half = 1;
             else if (a == "--patterns") patterns = split_list(next("--patterns"), ',');
+            else if (a == "--cards") {
+                for (const std::string& s : split_list(next("--cards"), ',')) cards.push_back(std::stoi(s));
+            }
             else {
                 std::printf("unknown argument %s\n", a.c_str());
                 return 2;
@@ -621,7 +910,12 @@ int main(int argc, char** argv) {
     if (mode == "q8") return mode_q8(g, limit);
     if (mode == "plan") return mode_plan(tries, 48, 512);
     if (mode == "experts") return mode_experts(g, layers, card, ncard, experts_half, patterns);
+    if (cards.empty()) {
+        if (card_given) cards.push_back(card);
+        else for (int c = 0; c < ncard; ++c) cards.push_back(c);
+    }
     if (mode == "pin") return mode_pin(g, card, ncard, layers);
+    if (mode == "mapdma") return mode_mapdma(g, layers, cards, ncard, experts_half, patterns);
     std::printf("unknown mode %s\n", mode.c_str());
     return 2;
 }

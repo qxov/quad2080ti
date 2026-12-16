@@ -8,6 +8,7 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -119,6 +120,10 @@ public:
         std::vector<std::string> names;
         bool cached = false;
     };
+    // `ahead` is how many groups the reader may hold in flight past the consumers; 3 is what every load of this line
+    // runs with. FNX_STAGER_AHEAD raises it for one start (capped by /proc/meminfo's MemAvailable: one buffer of the
+    // biggest group's size per group in flight), which moves disk reading further ahead of the cards' place chains
+    // without changing a byte of what the place chain sees. See stager_ahead() in gguf.cpp.
     Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahead = 3);
     ~Stager();
     Stager(const Stager&) = delete;
@@ -172,6 +177,8 @@ private:
     std::string error_;
     std::atomic<size_t> disk_bytes_{0}, cache_bytes_{0};
     double read_s_ = 0;
+    std::chrono::steady_clock::time_point t_made_;   // the Stager's own construction, for FNX_LOAD_TRACE's phase 5
+    bool first_line_ = false;                        // phase 5 said (under mu_)
     std::thread reader_;
     void run();
     void read_group(G& gr);

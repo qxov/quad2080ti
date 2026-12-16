@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "load_trace.hpp"   // FNX_LOAD_TRACE: the warm-up's phases
 #include "static_params.hpp"
 
 #include <cuda_runtime.h>
@@ -349,6 +350,9 @@ void Engine::warm_graphs() {
     use_lane(0);
     reset();
     // the prompt path's buffers (and cuBLAS's) with a read of two chunks, every lane's rotary table
+    // FNX_LOAD_TRACE phases 12..14: the warm-up in three parts - the prompt path, the verify windows, and the draft
+    // layer's and step()'s windows (with the batched precapture when FNX_PRECAP keeps layouts).
+    const auto t_pre = std::chrono::steady_clock::now();
     std::fprintf(stderr, "fnx: warm: prompt path (1100 tokens) ...\n");
     prefill(std::vector<int>(1100, tok), tok);
     std::fprintf(stderr, "fnx: warm: prompt path done\n");
@@ -358,13 +362,20 @@ void Engine::warm_graphs() {
         for (LaneDev& D : b->lanes)
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
+    FNX_TRACE(12, trace::ms_since(t_pre), "the prompt path read 1100 tokens on every card (its ring chunks and cuBLAS's workspaces "
+              "made), the lane reset, the lanes' rotary tables; from +%.0f to +%.0f ms of the process",
+              trace::ms_since(trace::t0, t_pre), trace::ms_from_start());
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
+    const auto t_ver = std::chrono::steady_clock::now();
     const int warm_max_t = (int) env_int("FNX_WARM_MAXT", 4);
     for (int T = 1; T <= warm_max_t; ++T) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
         std::fprintf(stderr, "fnx: warm: verify %d rows done%c", T, 10);
     }
+    FNX_TRACE(13, trace::ms_since(t_ver), "verify + commit for T = 1..%d rows (FNX_WARM_MAXT), each captured its graph on the "
+              "first sight; from +%.0f to +%.0f ms of the process", warm_max_t, trace::ms_since(trace::t0, t_ver), trace::ms_from_start());
+    const auto t_dr = std::chrono::steady_clock::now();
     if (mtp_ && stat::drafter().spec_drafts > 0)
         for (int T = 1; T <= warm_max_t; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
@@ -403,6 +414,11 @@ void Engine::warm_graphs() {
         use_lane(i);
         reset();
     }
+    FNX_TRACE(14, trace::ms_since(t_dr), "the draft layer's windows T = 1..%d, step() over 1..%d lane(s), the batched windows "
+              "(%s), then every lane reset; from +%.0f to +%.0f ms of the process", warm_max_t, (int) lanes.size(),
+              batch_drafts() != BatchDrafts::off ? (precap() ? "with FNX_PRECAP's precapture" : "one layout each, captured on sight")
+                                                 : "no batched drafts",
+              trace::ms_since(trace::t0, t_dr), trace::ms_from_start());
     use_lane(was);
     warming_ = false;
 }

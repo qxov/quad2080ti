@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "load_trace.hpp"   // FNX_LOAD_TRACE: the Engine ctor's own timer
 #include "static_params.hpp"
 #include "peer_probe.hpp"
 #include "pf_pick.hpp"
@@ -35,6 +36,10 @@ namespace fnx {
 
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_ctx, stat::MAX_CTX)) {
+    // FNX_LOAD_TRACE phase 11: this ctor. What comes before the card buffers is the config's checks, the rope's
+    // constants and the P2P probe; the card loop is every card's streams and scratch; then the prompt path's stages,
+    // the arena's sizing, and the K/V pool.
+    const auto t_eng = std::chrono::steady_clock::now();
     max_ctx = max_ctx_;
     lanes = 1;
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
@@ -246,7 +251,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         return p;
     };
 #endif
+    const auto t_cards0 = std::chrono::steady_clock::now();   // everything above: the checks, the rope, the P2P probe
     for (int c = 0; c < NCARD; ++c) {
+        const auto t_card = std::chrono::steady_clock::now();
         const CardW& w = m.cards[c];
         CardBuf* b = new CardBuf();
         b->dev = w.dev;
@@ -592,6 +599,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             }).detach();
         }
         cb_.push_back(b);
+        FNX_TRACE_CARD(11, w.dev, "buffers", trace::ms_since(t_card), "streams, events, the window and prompt scratch, the QSA and "
+                       "PLE buffers, the ring's mailboxes; the card already holds %.2f GiB of weights", (double) w.bytes / (1ULL << 30));
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
@@ -614,8 +623,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
+    const auto t_cards1 = std::chrono::steady_clock::now();   // the card buffers' loop ends; the next lines wire the rings
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
+    const auto t_pf = std::chrono::steady_clock::now();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
     // slots and FNX_ARENA_RESERVE_MIB, or FNX_ARENA_BASE_PAGES; the slots follow the own pages in the same allocation,
     // and the pool grows into them (lent coldest first) up to where every card keeps 2 MAXT TOPK slots. The buffers
@@ -757,6 +768,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             throw std::runtime_error("FNX_RING_TAG_START: want 1.." + std::to_string(TAG_END - 1) + ", got " + std::to_string(v));
         tag_max_ = (unsigned) v;
     }
+    FNX_TRACE(11, trace::ms_since(t_eng), "checks, rope and the P2P probe %.0f ms, the %d cards' buffers and the ring wiring %.0f ms, "
+              "the prompt path's stages %.0f ms, the arena sizing and the K/V pool to here %.0f ms; from +%.0f to +%.0f ms of the process",
+              trace::ms_since(t_eng, t_cards0), NCARD, trace::ms_since(t_cards0, t_cards1), trace::ms_since(t_cards1, t_pf),
+              trace::ms_since(t_pf), trace::ms_since(trace::t0, t_eng), trace::ms_from_start());
 }
 
 void Engine::clear_rings() {

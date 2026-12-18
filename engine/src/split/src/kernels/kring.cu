@@ -5,6 +5,7 @@
 
 namespace fnx {
 #include "topk.cuh"
+#include "kchain.cuh"   // FNX_OV_CHAIN: the fused draft chain's merge / source row / embed (its host launchers below)
 namespace {
 
 // ---------------------------------------------------------------- PLE block

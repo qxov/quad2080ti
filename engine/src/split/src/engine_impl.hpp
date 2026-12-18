@@ -128,6 +128,12 @@ struct CardBuf {
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16
     float *mtp_emb = nullptr, *mtp_en, *mtp_e2, *mtp_src, *mtp_hn, *mtp_h2, *mtp_R, *mtp_logits, *mtp_bv;
     int *mtp_bi, *mtp_ctl;
+    // FNX_OV_CHAIN (the fused draft chain, engine_common.cu's draft_chain_*): the second step's cell, tag and source
+    // row, and the merged draft index of each of the graph's two steps. Both exist only while the gate is on, so the
+    // default path's card memory is laid out exactly as before.
+    int *mtp_ctl2 = nullptr;
+    int* chain_di = nullptr;            // [2 steps][2]: the merged draft index, and the card it came from
+    std::vector<GraphSlot> chain_graphs = std::vector<GraphSlot>(MAXT + 1);
     // the batched draft layer (Engine::draft_lanes): per lane [pos0, tag], per row its cell, and the rows' pointer table (the main window's lane_rows, for the draft rows)
     int *mtp_lctl = nullptr, *mtp_row_pos = nullptr;
     const int** mtp_lane_rows = nullptr;
@@ -186,6 +192,7 @@ inline const char* window_error(unsigned err, bool draft) {
     if (err & 2u) return "a ring sum met a NaN or inf (or, on the fp16 ring, a value past its range)";
     if (err & 4u) return "an hc read's grid barrier timed out";
     if (err & 16u) return draft ? "the draft layer's logits hold a NaN or inf" : "the head's logits hold a NaN or inf";
+    if (err & 32u) return "a draft chain merge timed out (FNX_OV_CHAIN: a card's fused graph never met the others')";
     if (err) return "an error bit no message names";
     return nullptr;
 }

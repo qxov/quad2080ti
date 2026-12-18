@@ -396,6 +396,23 @@ inline void ring_call_check(int call, const char* who) {
 // with m.part set, this card's addend is the experts' weighted sum (written into x with the result)
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
 
+// FNX_OV_CHAIN: the fused draft chain's between-step work (kernels/kchain.cuh). One graph a card holds both draft
+// steps; what draft_rows_post does on the host between them runs here instead: the merge of the cards' draft argmaxes
+// over a page-locked mailbox every card reaches (the ring's mechanism, its own tags), the next step's source row (its
+// number in device memory, so one graph serves every kept count), and the chosen token's embedding row dequantized on
+// the card from a page-locked copy of token_embd.weight indexed by draft-vocabulary index.
+struct ChainMb {
+    int card = 0;
+    unsigned long long* mb = nullptr;   // shared, page-locked and mapped: [2 sets][NCARD][2] (draft index, logit | tag << 32)
+    const int* ctl = nullptr;           // this step's device ctl: [1] is its ring tag (the mailbox tag), [2] the next step's source row
+    int* out = nullptr;                 // this card's device: [2 steps][2] the merged draft index, then the winning card
+    unsigned* err = nullptr;            // bit 32: a merge's partner never published (bounded spin, kchain.cuh)
+    unsigned active = 0;                // bit c: card c's draft-vocabulary slice is not empty (draft_rows_post's test)
+};
+void chain_merge(const ChainMb& mb, const float* bv, const int* bi, int step, void* st);
+void chain_row_copy(const float* src, float* dst, const int* row, int w, void* st);
+void chain_embed(const uint8_t* tab, int row_bytes, const int* di, float* out, void* st);
+
 // R += bo * 2 sigmoid(inj / HC) per stream: a pending write applied on its own (before the PLE block)
 void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
 

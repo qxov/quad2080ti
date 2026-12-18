@@ -106,6 +106,22 @@ public:
     int draft_begin(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
                     bool cands = false);
     int draft_finish(bool cands = false);
+    // FNX_OV_CHAIN: draft #1 and the chain step that follows it in ONE fused graph per card. The cards do the between-
+    // step work themselves: the merge of their four draft argmaxes (draft_rows_post's rule, over a page-locked mailbox),
+    // the draft index -> token map, the chosen token's embedding row (Q8_0, read from a page-locked copy of
+    // token_embd.weight indexed by draft-vocabulary index), and the next step's source row. The host writes both
+    // steps' (cell, tag, source row) into device memory, launches one graph a card, and takes both drafts from pinned
+    // memory after ONE sync a card. Only the greedy path can use it: no penalties (penalizes() needs temperature > 0)
+    // and no candidate list. Returns 0 when the fused graph went onto the cards; -1 when this round cannot use it,
+    // which leaves every card untouched so the caller runs the ordinary draft_begin/draft_finish.
+    bool chain_ready() const { return chain_ok_; }
+    int draft_chain_begin(int T, const std::vector<int>& tokens, int pos0, int chain_src_row, int chain_pos0);
+    // one sync a card, then the chain's drafts: last_chain_tokens[0] is the first step's (what draft() returns),
+    // last_chain_tokens[1] the chain step's. The host re-runs the merge over the mailbox words the cards published:
+    // a disagreement throws, because a silent one would be a different draft and so a different round.
+    int draft_chain_finish();
+    std::vector<int> last_chain_tokens;   // per fused step, its draft token
+    double last_chain_sync_ms = 0.0;       // and its sync wait, for the FNX_SEAM_LOG row
     // FNX_BATCH_DRAFT: draft() for several lanes in one draft-layer window (greedy, no penalties): lane reqs[i].lane's reqs[i].T rows (source rows as draft() takes them,
     // tokens and cells from pos0), the rows of the lanes one after the other (at most MAXT in all). Returns each lane's draft (for the token after its last row).
     // The window runs eagerly. A chained step (from_main false) takes its source row from the batch before: src_row is the row's index in THAT window. The engine's
@@ -122,11 +138,12 @@ public:
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
-    // The round-seam breakdown for the draft path: pre's embed loop, pre's enqueue, post's sync wait. The merge
-    // and vocab lookup are what is left of last_draft_ms after these three.
+    // The same round-seam breakdown for the draft path (FNX_SEAM_LOG): pre's embed loop, pre's enqueue, post's sync
+    // wait; the merge and the vocab lookup are what is left of last_draft_ms after these three. session.cpp's seam row
+    // reads them, so they are the public metrology of the draft path (they were not: the stamps commit did not build).
     double last_draft_embed_ms = 0.0, last_draft_enq_ms = 0.0, last_draft_sync_ms = 0.0;
-    // verify()'s launch split: the upload loop, the graph launches, the download enqueues (max over the cards'
-    // pool threads; the three sum to last_launch_ms up to the pool's own cost).
+    // verify()'s launch split: the upload loop, the graph launches, the download enqueues (max over the cards' pool
+    // threads; the three sum to last_launch_ms up to the pool's own cost).
     double last_upload_ms = 0.0, last_graphlaunch_ms = 0.0, last_download_ms = 0.0;
     // DFlash2 (df2_bridge.hpp), in place of the draft layer: attach the loaded Bridge after the Engine is made and before warm_graphs() (the window
     // graphs then carry the tap kernels). Lane i's drafter is Bridge lane i. Windows (verify, verify_rows) tap their rows on the drafter's card; after
@@ -353,7 +370,8 @@ private:
     struct Pinned {              // per-window host copies, page-locked
         float* R0;
         float* mtp_emb;
-        int* mtp_ctl;
+        int* mtp_ctl;          // a draft step's ctl source: [0] cell, [1] ring tag
+        int* mtp_ctl2;         // FNX_OV_CHAIN: the fused chain's second step: [0] cell, [1] its ring tag, [2] its source row
         int* mtp_lctl;
         int* mtp_row_pos;
         int* mtp_pen_l;          // per lane, per card: penalize_row's pen
@@ -373,6 +391,12 @@ private:
         unsigned* mtp_tk_err;
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
+        // FNX_OV_CHAIN: the fused draft chain's page-locked pieces (kernels/kchain.cuh reads all three on the cards):
+        // the merge mailbox, the draft vocabulary's embedding rows in the main table's own Q8_0 bytes (one row per
+        // draft-vocabulary index), and each card's merged (draft index, winning card) pair
+        unsigned long long* chain_mb = nullptr;   // [2 sets][NCARD][2]
+        uint8_t* chain_emb = nullptr;             // [nvocab][row_bytes]
+        int* chain_out = nullptr;                 // [NCARD][2 steps][2]
     } h_{};
     struct TopHost {             // top_tokens()'s page-locked copies
         int *pen_tok = nullptr, *pen_cnt = nullptr, *pen_n = nullptr;
@@ -440,8 +464,17 @@ private:
     void df2_catch_up(int lane, int pos0);
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
-    void mtp_enqueue(int T);
+    void mtp_enqueue(int T, int ctl_slot = 0);   // 0: b.mtp_ctl, 1: b.mtp_ctl2 (FNX_OV_CHAIN's second step)
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
+    // FNX_OV_CHAIN: the fused chain's between-step kernels (kernels/kchain.cuh), run on each card between the two
+    // mtp_enqueue calls of one capture, and its buffers, made only while the gate is on
+    void chain_glue(int step, int rows);
+    bool chain_on_ = false;      // FNX_OV_CHAIN was asked for at mtp_attach
+    bool chain_ok_ = false;      // ... and its buffers and vocabulary copy are in place
+    unsigned chain_active_ = 0;  // bit c: card c's draft-vocabulary slice is not empty
+    size_t chain_row_bytes_ = 0;
+    unsigned chain_tag_a_ = 0, chain_tag_b_ = 0;   // the two steps' ring tags (also the mailbox tags)
+    int chain_pending_ = 0;      // the T of a begun-but-not-finished fused chain
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
     // FNX_PF_RCCL (AMD, hip/rccl.h): the prompt's chunk sums through RCCL, loaded at run time; rccl_ holds the library and the communicators (null: the host exchange)

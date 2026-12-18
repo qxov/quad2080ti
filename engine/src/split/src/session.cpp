@@ -462,6 +462,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // touch; the stream order on b.st stays as it was, and an enqueued draft stays exactly the one the original
     // order would have enqueued (the pre-scan's done decision matches the emit loop's).
     const bool ov = !sample && !df2 && env_num("FNX_OV_ORDER", 0) != 0.0;
+    // FNX_OV_CHAIN: the fused draft chain (Engine::draft_chain_begin/finish): draft #1 and the chain step after it in
+    // ONE graph a card, and ONE sync a card for both drafts, the between-step merge / vocab map / embed done on the
+    // cards. It needs: the greedy path (no candidate list, and no penalty row - this path excludes sampling, and
+    // penalizes() needs temperature > 0, so on it the penalty row is empty by construction: nothing has to be rebuilt
+    // on the card), a chain length the host knows before the draft (FNX_DRAFT_ADAPT=0), at least two drafts, and the
+    // engine's chain buffers, which exist only while the gate is on. The chain step's source row and cell are the ones
+    // the unfused path would use, because on this path an enqueued draft always keeps every row of its window (used
+    // equals the window's row count: pre_done and done agree, checked below). With K_ above 2 the steps after the first
+    // go the ordinary way, chained off the fused step's own row exactly as they chain off any other.
+    const bool chain_fused = ov && !adapt && !pen_drafts && K_ >= 2 && e_.chain_ready();
     // FNX_SEAM_LOG=path: metrology only. One CSV row a round, pricing the round seam: verify (its embed, launch,
     // GPU span and host total), the accept counters, the emit, the commit, draft #1, the lookup, the MTP chain.
     std::FILE* seam = std::getenv("FNX_SEAM_LOG") ? std::fopen(std::getenv("FNX_SEAM_LOG"), "a") : nullptr;
@@ -595,9 +605,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             for (int j = 0; j < n; ++j)
                 if (is_eos(o[j]) || produced + j + 1 >= max_new) { pre_done = true; break; }
             Engine::Penalties::Row pen;
+            bool fused_on = false;   // the fused chain did go onto the cards (draft_chain_begin may still refuse a round)
             if (!pre_done) {
                 if (pen_drafts) pen = penalty_row(pen_seq, s);
-                e_.draft_begin(n, true, 0, std::vector<int>(o.begin(), o.begin() + n), p, pen_drafts ? &pen : nullptr, false);
+                if (chain_fused)   // the chain step reads the T-row pass's row n - 1 at cell p + n: this round keeps all n rows
+                    fused_on = e_.draft_chain_begin(n, std::vector<int>(o.begin(), o.begin() + n), p, n - 1, p + n) == 0;
+                if (!fused_on)
+                    e_.draft_begin(n, true, 0, std::vector<int>(o.begin(), o.begin() + n), p, pen_drafts ? &pen : nullptr, false);
             }
             const auto tdb = std::chrono::steady_clock::now();
             int used = 0;
@@ -623,6 +637,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             ++st.rounds;
             st.drafts_offered += (long) drafts.size();
             st.drafts_accepted += used - 1;
+            if (fused_on && used != n)
+                throw std::runtime_error("FNX_OV_CHAIN: the emit kept " + std::to_string(used) + " rows but the fused chain was "
+                                         "enqueued for a window that keeps all " + std::to_string(n) + " (its chain cell and source row "
+                                         "are those of that window)");
             if (done) {
                 td1 = tlk = tch = te; seamrow(n, "done");
                 break;
@@ -630,10 +648,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             Dist q1;
             int d1 = 0;
             if (!pre_done) {
-                d1 = e_.draft_finish(false);
+                d1 = fused_on ? e_.draft_chain_finish() : e_.draft_finish(false);
                 seam_draft1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdb).count();
                 seam_d1e = e_.last_draft_embed_ms, seam_d1q = e_.last_draft_enq_ms, seam_d1s = e_.last_draft_sync_ms;
                 st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+                if (fused_on) ++st.draft_calls;   // the chain step rode along with draft #1: two draft calls, one sync a card
             } else {   // cannot happen: pre_done and done agree - keep it loud just in case
                 throw std::runtime_error("FNX_OV_ORDER: the pre-scan and the emit disagreed about the stop");
             }
@@ -648,6 +667,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             tlk = std::chrono::steady_clock::now();
             if (!drafts.empty()) {
                 ++st.lookup_rounds;
+                // FNX_OV_CHAIN: when the fused chain went onto the cards, its chain step ran even though the lookup
+                // won and its draft is dropped here. The cell it wrote (p + used) is the cell the NEXT draft pass
+                // writes as its own row 0 before anything reads it, so the draft layer's K/V history ends the same;
+                // the cost is one draft row in a lookup round. The window's job: show that agreement holds.
                 qs[0] = std::move(q1);
                 tch = tlk; seamrow(n, "ov-lookup");
                 continue;
@@ -658,13 +681,18 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             seam_che = seam_chs = seam_chq = 0.0;
             for (int j = 1; j < k; ++j) {
                 if (pen_drafts) pen_seq.push_back(drafts.back());
+                if (fused_on && j == 1) {   // the fused graph ran this step between its two drafts: same source row
+                    drafts.push_back(e_.last_chain_tokens[1]);   // (the T-row pass's row used - 1), same cell (p + used)
+                    qs.push_back(Dist{});
+                    continue;
+                }
                 Dist q;
                 drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
                 qs.push_back(std::move(q));
                 seam_che += e_.last_draft_embed_ms, seam_chs += e_.last_draft_sync_ms, seam_chq += e_.last_draft_enq_ms;
             }
             tch = std::chrono::steady_clock::now();
-            seamrow(n, "ov-mtp");
+            seamrow(n, fused_on ? "ov-mtp-fused" : "ov-mtp");
             continue;
         }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted

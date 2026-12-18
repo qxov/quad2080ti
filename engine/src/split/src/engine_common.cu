@@ -534,7 +534,7 @@ Engine::~Engine() {
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
-        for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
+        for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs, &b->chain_graphs})
             for (CardBuf::GraphSlot& s : *slots)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
         for (auto& v : b->batch_cache)
@@ -1648,6 +1648,134 @@ int Engine::draft_rows_post(bool cands) {
     }
     last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - draft_t0_).count();
     return mtp_->vocab[h_.bi[best]];
+}
+
+// ------------------------------------------------------------------ FNX_OV_CHAIN: the fused draft chain
+// draft() plus the chain step that follows it as ONE graph a card. The bytes on the cards are the two draft_rows()
+// calls' (the same kernels, the same buffers, the same order), and what the host used to do between them - sync, merge
+// the four argmaxes, map the draft index to a token, dequantize that token's embedding row, choose the source row -
+// runs on the cards between the two mtp_enqueue calls (engine.cu's chain_glue, kernels/kchain.cuh).
+// The gate is session.cpp's: only the greedy solo path asks for it, which is also the only path where the penalty row
+// is certainly empty (penalizes() needs temperature > 0, and this path excludes sampling), so no penalty state has to
+// be rebuilt on the card. Returns 0 when the fused graph went onto the cards, -1 when it cannot serve this round
+// (nothing has been enqueued in that case, so the caller runs the ordinary draft_begin/draft_finish).
+int Engine::draft_chain_begin(int T, const std::vector<int>& tokens, int pos0, int chain_src_row, int chain_pos0) {
+    if (!chain_ok_ || chain_pending_) return -1;
+    if (!mtp_ || !h_.mtp_emb || !h_.chain_emb) return -1;
+    if (!h_.R0) return -1;                                       // the draft reads a window's rows, as draft() does
+    if (T < 1 || T > MAXT || (int) tokens.size() != T) return -1;
+    if (chain_src_row < 0 || chain_src_row >= T) return -1;      // the chain step reads the T-row pass's own row
+    if (pos0 < 0 || pos0 + T > max_ctx_ || chain_pos0 < 0 || chain_pos0 + 1 > max_ctx_) return -1;
+    ensure_pages(chain_pos0 + 1);   // the chain step's cell too, before the graph can read its page table
+    draft_t0_ = std::chrono::steady_clock::now();
+    // step 1's embeddings, the host's own rows exactly as draft_rows_pre builds them: only the chain step's row comes
+    // from the card, out of h_.chain_emb, once the merge has picked it
+    for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
+    last_draft_embed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - draft_t0_).count();
+    h_.mtp_ctl[0] = pos0;
+    h_.mtp_ctl[1] = (int) (chain_tag_a_ = ring_tag());
+    h_.mtp_ctl2[0] = chain_pos0;
+    h_.mtp_ctl2[1] = (int) (chain_tag_b_ = ring_tag());   // the second exchange needs a tag of its own: the ring's
+    h_.mtp_ctl2[2] = chain_src_row;                       // words are set by tag, and its parity picks the buffer set
+    // both steps call penalize_row inside the draft head: with no penalties this is the same 0 the unfused path uploads
+    for (int c = 0; c < NCARD; ++c) h_.mtp_pen[(size_t) c * (1 + 2 * PEN_CAP)] = 0;
+    const std::vector<int> key = graph_key({cur_});
+    if (cb_[0]->chain_graphs[T].key != key || !cb_[0]->chain_graphs[T].exec) {   // capturing queues no work
+        const auto tc = std::chrono::steady_clock::now();
+        for (CardBuf* b : cb_) {
+            ck(cudaSetDevice(b->dev), "set");
+            ck(cudaStreamBeginCapture(b->st, cudaStreamCaptureModeRelaxed), "begin chain capture");
+        }
+        mtp_enqueue(T, 0);
+        chain_glue(0, T);
+        mtp_enqueue(1, 1);
+        chain_glue(1, 1);
+        for (CardBuf* b : cb_) {
+            ck(cudaSetDevice(b->dev), "set");
+            cudaGraph_t g;
+            ck(cudaStreamEndCapture(b->st, &g), "end chain capture");
+            install_graph(b->chain_graphs[T], g, key);
+        }
+        ++cap_stat[1].n;
+        cap_stat[1].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+    }
+    std::vector<const float*> src;
+    for (CardBuf* b : cb_) src.push_back(draft_src(*b, true));
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaMemcpyAsync(b.mtp_src, src[c], (size_t) T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "chain source rows");
+        ck(cudaMemcpyAsync(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "chain embeddings");
+        ck(cudaMemcpyAsync(b.mtp_ctl, h_.mtp_ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "chain ctl");
+        ck(cudaMemcpyAsync(b.mtp_ctl2, h_.mtp_ctl2, 3 * sizeof(int), cudaMemcpyHostToDevice, b.st), "chain ctl 2");
+        ck(cudaMemcpyAsync(b.mtp_pen, h_.mtp_pen + (size_t) c * (1 + 2 * PEN_CAP), 4, cudaMemcpyHostToDevice, b.st), "chain penalties");
+        ck(cudaEventRecord(b.ev0, b.st), "event");
+        ck(cudaGraphLaunch(b.chain_graphs[T].exec, b.st), "chain graph launch");
+        ck(cudaEventRecord(b.ev1, b.st), "event");
+        ck(cudaMemcpyAsync(h_.chain_out + (size_t) c * 4, b.chain_di, 4 * sizeof(int), cudaMemcpyDeviceToHost, b.st), "chain drafts");
+        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "chain err");
+    });
+    chain_pending_ = T;
+    draft_t_pre_ = std::chrono::steady_clock::now();
+    last_draft_enq_ms = std::chrono::duration<double, std::milli>(draft_t_pre_ - draft_t0_).count();
+    return 0;
+}
+
+// one sync a card and both drafts; then the host runs the same merge over the words the cards published (their mailbox
+// entries are host memory, so this costs four loads) and refuses the round if a card picked otherwise: a fused chain
+// that quietly chose another token would be a different draft, and a different draft is a different round.
+int Engine::draft_chain_finish() {
+    if (!chain_pending_) throw std::runtime_error("draft_chain_finish: no fused draft chain was begun");
+    chain_pending_ = 0;
+    unsigned err = 0;
+    float gpu_ms = 0.f;
+    const auto ts0 = std::chrono::steady_clock::now();
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        ck(cudaStreamSynchronize(cb_[c]->st), "chain sync");
+        err |= h_.err[c];
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, cb_[c]->ev0, cb_[c]->ev1), "event time");
+        gpu_ms = std::max(gpu_ms, ms);
+    }
+    last_chain_sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+    last_draft_sync_ms = last_chain_sync_ms;
+    last_draft_gpu_ms = gpu_ms;
+    if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft chain: ") + e);
+    last_chain_tokens.assign(2, -1);
+    for (int step = 0; step < 2; ++step) {
+        const unsigned tag = step ? chain_tag_b_ : chain_tag_a_;
+        const size_t set = tag & 1u;
+        float sval[NCARD];
+        int si[NCARD];
+        for (int c = 0; c < NCARD; ++c) {
+            const unsigned long long* slot = h_.chain_mb + (set * (size_t) NCARD + (size_t) c) * 2;
+            const unsigned long long w = slot[1];
+            if ((unsigned) (w >> 32) != tag)
+                throw std::runtime_error("draft chain: card " + std::to_string(c) + " published nothing for its step " +
+                                         std::to_string(step + 1) + " (tag " + std::to_string(tag) + ")");
+            si[c] = (int) slot[0];
+            const unsigned bits = (unsigned) w;
+            float v;
+            std::memcpy(&v, &bits, 4);
+            sval[c] = v;
+        }
+        int best = 0;
+        for (int c = 1; c < NCARD; ++c)
+            if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && sval[c] > sval[best]) best = c;
+        for (int c = 0; c < NCARD; ++c) {
+            const int got = h_.chain_out[(size_t) c * 4 + step * 2];
+            if (got != si[best])
+                throw std::runtime_error("draft chain: card " + std::to_string(c) + "'s merge took draft index " + std::to_string(got) +
+                                         ", the host's merge of the same words takes " + std::to_string(si[best]) +
+                                         " (logits " + std::to_string(sval[c]) + " and " + std::to_string(sval[best]) + ")");
+        }
+        const int di = si[best];
+        if (di < 0 || di >= (int) mtp_->vocab.size())
+            throw std::runtime_error("draft chain: draft index " + std::to_string(di) + " is outside the draft vocabulary");
+        last_chain_tokens[step] = mtp_->vocab[(size_t) di];
+    }
+    last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - draft_t0_).count();
+    return last_chain_tokens[0];
 }
 
 

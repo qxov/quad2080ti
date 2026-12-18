@@ -784,6 +784,9 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
+    // FNX_OV_CHAIN: the draft chain's merge mailbox carries tags too, so a tag that starts again from 1 needs it zeroed
+    // with the rest (every card is idle here, and it is host memory)
+    if (h_.chain_mb) std::memset(h_.chain_mb, 0, 2 * (size_t) NCARD * 2 * sizeof(unsigned long long));
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
     std::fprintf(stderr, "fnx: ring tags reached %u: the rings' buffers cleared, tags start again\n", tag_max_);
     tag_max_ = 1;
@@ -1625,6 +1628,55 @@ void Engine::mtp_attach(const Mtp& mtp) {
     }
     draft_index_.assign((size_t) m_.vocab, -1);
     for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
+    // FNX_OV_CHAIN: the fused draft chain's buffers, made only while the gate is on so the default path's card memory,
+    // pinned set and load time stay exactly as they were. What it needs beyond the draft layer itself:
+    //   * a page-locked mailbox the four cards merge their argmaxes through (the ring's own mechanism, kernels/kring.cu);
+    //   * the draft vocabulary's embedding rows in the main table's own Q8_0 bytes. The table itself cannot be read by
+    //     a card: model.cpp keeps token_embd.weight in the GGUF mapping and only mlock's it (lock_tables), never
+    //     cudaHostRegister (its cudaHostRegister at model.cpp:318 is FNX_LOAD_PIPE's group buffer), so the rows the
+    //     chain step needs are copied once, here, into cudaHostAlloc'd memory every card reaches;
+    //   * a second device ctl (the chain step's cell, tag and source row) and room for each step's merged index.
+    chain_on_ = env_int("FNX_OV_CHAIN", 0) != 0;
+    if (chain_on_) {
+        chain_active_ = 0;
+        for (int c = 0; c < NCARD; ++c)
+            if (mtp.cards[c].dv1 > mtp.cards[c].dv0) chain_active_ |= 1u << c;
+        chain_row_bytes_ = m_.tok_embd->row_bytes();
+        const int nv = (int) mtp.vocab.size();
+        const size_t bytes = (size_t) nv * chain_row_bytes_;
+        if (m_.tok_embd->type != T_Q8_0)
+            std::fprintf(stderr, "fnx: FNX_OV_CHAIN off: token_embd.weight is not Q8_0\n");
+        else if (chain_active_ != (1u << NCARD) - 1u)
+            std::fprintf(stderr, "fnx: FNX_OV_CHAIN off: a card holds no part of the draft vocabulary\n");
+        else if (!nv || bytes / (chain_row_bytes_ ? chain_row_bytes_ : 1) != (size_t) nv)
+            std::fprintf(stderr, "fnx: FNX_OV_CHAIN off: %d draft-vocabulary rows do not size a page-locked copy\n", nv);
+        else {
+            try {
+                if (!h_.chain_emb) {   // the same Engine never attaches twice; keep the copy if it does
+                    h_.chain_mb = hxalloc<unsigned long long>(2 * (size_t) NCARD * 2);
+                    h_.chain_out = halloc<int>((size_t) NCARD * 4);
+                    h_.chain_emb = halloc<uint8_t>(bytes);
+                    if (!h_.mtp_ctl2) h_.mtp_ctl2 = halloc<int>(3);
+                }
+                for (int i = 0; i < nv; ++i)
+                    std::memcpy(h_.chain_emb + (size_t) i * chain_row_bytes_,
+                                m_.tok_embd->data + (size_t) mtp.vocab[(size_t) i] * chain_row_bytes_, chain_row_bytes_);
+                for (int c = 0; c < NCARD; ++c) {
+                    CardBuf& b = *cb_[c];
+                    ck(cudaSetDevice(b.dev), "set");
+                    if (!b.mtp_ctl2) b.mtp_ctl2 = dalloc<int>(3);
+                    if (!b.chain_di) b.chain_di = dalloc<int>(4);
+                }
+                chain_ok_ = true;
+                std::fprintf(stderr, "fnx: FNX_OV_CHAIN=1: one fused graph a card holds both draft steps; %d draft-vocabulary "
+                                     "rows (%.2f GiB) page-locked for the cards' embedding reads\n",
+                             nv, (double) bytes / (double) (1u << 30));
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "fnx: FNX_OV_CHAIN=1 could not be set up (%s): the ordinary draft path runs\n", e.what());
+            }
+        }
+        std::fflush(stderr);
+    }
     if (!h_.bv) {
         h_.bv = halloc<float>(NCARD * MAXT);
         h_.bi = halloc<int>(NCARD * MAXT);
@@ -1635,13 +1687,16 @@ void Engine::mtp_attach(const Mtp& mtp) {
 // one draft-layer window of T rows from b.mtp_src (rows of D) and b.mtp_emb (the tokens' embeddings), cells at
 // mtp_ctl[0]: R = fc_hidden(rms(src) w) per stream + fc_embedding(rms(emb) w), then the layer as a main attention
 // layer, then the final mixer and this card's draft head rows
-void Engine::mtp_enqueue(int T) {
+// FNX_OV_CHAIN: ctl_slot 1 takes the cells and the ring tag from b.mtp_ctl2 instead (the chain step of a fused graph,
+// whose cell, tag and source row the host wrote before the graph launched); 0 is b.mtp_ctl, exactly as before.
+void Engine::mtp_enqueue(int T, int ctl_slot) {
     const float eps = m_.eps;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
         const MtpCard& mc = mtp_->cards[c];
         const LayerW& L = mc.L;
+        const int* ctl = ctl_slot ? b.mtp_ctl2 : b.mtp_ctl;
         ck(cudaSetDevice(b.dev), "set");
         rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
         quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
@@ -1654,13 +1709,13 @@ void Engine::mtp_enqueue(int T) {
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
-        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
-        ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
+        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128);
+        ring_sum(b.ring, b.bo_a, T, (const unsigned*) (ctl + 1), 0, b.st);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, ctl_slot ? b.mtp_ctl2 : b.mtp_ctl);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1670,6 +1725,30 @@ void Engine::mtp_enqueue(int T) {
         dense(mc.head, b.xq, b.mtp_logits, b, T);
         penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+    }
+}
+
+// FNX_OV_CHAIN: what sits between the two draft steps of one fused graph, on every card. step 0 follows the T-row step:
+// publish this card's argmax of its last row and take the four, then set up the chain step - its source row (the draft
+// layer's own row mtp_ctl2[2] of the pass that just ran, its number in device memory so one graph covers every kept
+// count) and the merged token's embedding row, dequantized into mtp_emb row 0. step 1 follows the 1-row step and only
+// merges: its result is what the host reads after its one sync.
+void Engine::chain_glue(int step, int rows) {
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "set");
+        ChainMb mb;
+        mb.card = c;
+        mb.mb = h_.chain_mb;
+        mb.ctl = step == 0 ? b.mtp_ctl : b.mtp_ctl2;
+        mb.out = b.chain_di;
+        mb.err = b.ring.err;
+        mb.active = chain_active_;
+        const int last = MTP_HEAD_EVERY_ROW ? rows - 1 : 0;
+        chain_merge(mb, b.mtp_bv + last, b.mtp_bi + last, step, b.st);
+        if (step != 0) continue;
+        chain_row_copy(b.mtp_R, b.mtp_src, b.mtp_ctl2 + 2, ROW_W, b.st);
+        chain_embed(h_.chain_emb, (int) chain_row_bytes_, b.chain_di, b.mtp_emb, b.st);
     }
 }
 

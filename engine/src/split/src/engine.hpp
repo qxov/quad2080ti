@@ -161,6 +161,11 @@ public:
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
     void df2_defer(const Df2Req& r);
     double last_df2_ms = 0.0;   // the wall time of the last df2_draft
+    // df2_draft's own round-seam split (FNX_SEAM_LOG's d1enq_ms / d1sync_ms on df2 rows): the wall time of issuing the
+    // round (the catch-up, the taps' D2D copy, the graph launches) and the wall time spent waiting on it (every lane's
+    // cudaStreamSynchronize in draft_finish, plus reading the picks back). last_df2_gpu_ms is the GPU span between an
+    // event pair on each lane's drafter stream (this round's tap copy + the graph), summed over the lanes in the call.
+    double last_df2_enq_ms = 0.0, last_df2_sync_ms = 0.0, last_df2_gpu_ms = 0.0;
     // positions of lane's prompt taps now in its host ring [lo, hi), and what its drafter holds (diagnostics)
     struct Df2Info { long lo = 0, hi = 0, ring_hi = 0; };
     Df2Info df2_info(int lane) const;
@@ -457,6 +462,7 @@ private:
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)
+        cudaEvent_t g0 = nullptr, g1 = nullptr;   // df2_draft's GPU-span stamps, recorded on this lane's drafter stream (metrology)
     };
     std::vector<Df2Lane> df2_lane_;
     int df2_seg_end_ = 0;            // the position one past the current prefill() call's last row

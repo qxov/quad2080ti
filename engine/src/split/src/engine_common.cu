@@ -2008,12 +2008,25 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
             p0 += n - df2::kRows;
             n = df2::kRows;
         }
+        Df2Lane& L = df2_lane_[(size_t) r.lane];
+        if (!L.g1) { ck(cudaEventCreate(&L.g0), "df2 span ev0"); ck(cudaEventCreate(&L.g1), "df2 span ev1"); }   // created once per lane, on the card the drafter sits on
+        ck(cudaEventRecord(L.g0, (cudaStream_t) B.stream(r.lane)), "df2 span rec0");   // after anything the catch-up enqueued: the span covers this round's stream work only
         ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
         if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
+        ck(cudaEventRecord(L.g1, (cudaStream_t) B.stream(r.lane)), "df2 span rec1");
     }
-    for (Df2Req& r : reqs)
+    const auto t_enq = std::chrono::steady_clock::now();   // the issuing is done: what follows only waits (draft_finish's cudaStreamSynchronize per lane) and reads the picks back
+    double gpu = 0.0;
+    for (Df2Req& r : reqs) {
         if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
-    last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        float gms = 0.0f;   // finish left the lane's stream empty, so both stamps are complete: the taps' copy + the graph
+        if (cudaEventElapsedTime(&gms, df2_lane_[(size_t) r.lane].g0, df2_lane_[(size_t) r.lane].g1) == cudaSuccess) gpu += (double) gms;
+    }
+    const auto t_done = std::chrono::steady_clock::now();
+    last_df2_ms = std::chrono::duration<double, std::milli>(t_done - t0).count();
+    last_df2_enq_ms = std::chrono::duration<double, std::milli>(t_enq - t0).count();
+    last_df2_sync_ms = std::chrono::duration<double, std::milli>(t_done - t_enq).count();
+    last_df2_gpu_ms = gpu;
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
         static double ms[MAXT + 1] = {};

@@ -739,8 +739,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             e_.df2_draft(rq);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
             td1 = std::chrono::steady_clock::now();
-            seam_draft1 = e_.last_df2_ms;   // the DFlash2 call is this round's draft #1; its embed/enqueue/sync split is not priced apart
-            seam_d1e = seam_d1q = seam_d1s = 0.0, seam_che = seam_chs = seam_chq = 0.0;
+            seam_draft1 = e_.last_df2_ms;   // the DFlash2 call is this round's draft #1: its enqueue/wait split comes from df2_draft (no embed step on this path, so d1embed stays 0)
+            seam_d1e = 0.0, seam_d1q = e_.last_df2_enq_ms, seam_d1s = e_.last_df2_sync_ms;
+            seam_che = seam_chs = seam_chq = 0.0;
             const int d1 = rq[0].tokens[0];
             drafts = lookup(ctx, d1);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
             tlk = std::chrono::steady_clock::now();

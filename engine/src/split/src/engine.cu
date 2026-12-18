@@ -100,6 +100,16 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
     bool peer_on = false;
     int peer_parts = 0;
     bool bfly_ok = false;   // this box's fast 4-cycle (NVLink pairs + PHB pairs) is fully peer-reachable: the butterfly sum can push
+    // the ring partners chosen from the pinned link-class table (stat::IRON_LINK), not from an index formula:
+    // np = the NVLink-class partner, pp = the remaining peer (the PCIe pair: x16 for the hubs, x8 for the
+    // leaves). is_hub: one of the two x16 hubs. five_ok: the five-step form's shape holds and its edges are
+    // live peers (see the five-step wiring below); five_push[k]: stage k runs as a push (the writer stores
+    // into the reader's mailbox, the reader's wait stays local) or as a pull (the reader's remote LOAD).
+    int ring_np[NCARD], ring_pp[NCARD];
+    for (int c = 0; c < NCARD; ++c) ring_np[c] = ring_pp[c] = -1;
+    bool ring_hub[NCARD] = {};
+    bool five_ok = false;
+    bool five_push[3] = {};
 #if FNX_HIP
     {
         std::vector<int> devs;
@@ -173,6 +183,63 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             }
         fullmesh_ = stat::IRON_P2P_FULLMESH;
         bfly_ok = stat::IRON_P2P_BFLY;
+        // the ring partners from the pinned link classes: every card's NVLink-class partner is np (the
+        // butterfly's first hop, the five-step's leaf link), its remaining peer is pp (the butterfly's
+        // second hop, the five-step's hub exchange: x16 for the two hubs, x8 between the two leaves).
+        // The live probe above must already have reproduced IRON_P2P, which is IRON_LINK's P2P view
+        // (static_assert in static_params.hpp), so a table that has drifted off this box refuses the start.
+        bool topo_ok = NCARD == 4;
+        for (int c = 0; c < NCARD && topo_ok; ++c) {
+            int nv = -1, phb = -1;
+            for (int j = 0; j < NCARD; ++j) {
+                if (j == c) continue;
+                if (stat::IRON_LINK[c][j] == stat::IRON_LINK_NVLINK) { if (nv >= 0) topo_ok = false; nv = j; }
+                else if (stat::IRON_LINK[c][j] != stat::IRON_LINK_SYS) { if (phb >= 0) topo_ok = false; phb = j; }
+            }
+            if (nv < 0 || phb < 0) topo_ok = false;
+            ring_np[c] = nv, ring_pp[c] = phb;
+            ring_hub[c] = phb >= 0 && stat::IRON_LINK[c][phb] == stat::IRON_LINK_X16;
+        }
+        // the five-step shape: exactly two hubs joined by the x16 pair (pp is the other hub both ways),
+        // every leaf's np a hub and every hub's np a leaf, the leaves' pp the other leaf
+        if (topo_ok) {
+            int nhub = 0;
+            for (int c = 0; c < NCARD; ++c) nhub += ring_hub[c] ? 1 : 0;
+            if (nhub != NCARD / 2) topo_ok = false;
+            for (int c = 0; c < NCARD && topo_ok; ++c) {
+                const int np = ring_np[c], pp = ring_pp[c];
+                if (np < 0 || pp < 0 || ring_np[pp] != c) topo_ok = false;
+                else if (ring_hub[c]) { if (!ring_hub[np] || !ring_hub[pp]) topo_ok = false; }
+                else if (ring_hub[np] || ring_hub[pp]) topo_ok = false;
+            }
+        }
+        if (!topo_ok)
+            throw std::runtime_error("fnx: CONFIG DRIFT: this build's pinned link table (src/static_params.hpp, "
+                                     "IRON_LINK) does not give the ring its partners: every card wants exactly one "
+                                     "NVLink-class and one PCIe-class peer, and the five-step shape two x16 hubs "
+                                     "with one NVLink leaf each");
+        // every directed edge the sums may use must be a live peer edge; a missing direction turns that
+        // stage into a pull (the reader's remote LOAD), no edge at all turns the five-step off
+        {
+            bool p0 = true, p1 = true, p2 = true, u0 = true, u1 = true, u2 = true;
+            for (int c = 0; c < NCARD; ++c) {
+                if (!ring_hub[c]) continue;
+                const int leaf = ring_np[c], other = ring_pp[c];
+                p0 = p0 && edge[leaf][c];                       // leaf pushes its partial into my mailbox
+                u0 = u0 && (edge[leaf][c] || edge[c][leaf]);    // else I pull it from the leaf's own mailbox
+                p2 = p2 && edge[c][leaf];                       // I push the finished sum into the leaf's mailbox
+                u2 = u2 && (edge[c][leaf] || edge[leaf][c]);    // else the leaf pulls it from mine
+                p1 = p1 && edge[c][other] && edge[other][c];    // the hubs' folded sums, one direction each
+                u1 = u1 && (edge[c][other] || edge[other][c]);
+            }
+            five_ok = u0 && u1 && u2;
+            five_push[0] = p0, five_push[1] = p1, five_push[2] = p2;
+        }
+        for (int c = 0; c < NCARD; ++c)
+            std::fprintf(stderr, "fnx: ring partners: card %d -> np=%d (%s), pp=%d (%s), %s%c", c,
+                         ring_np[c], stat::iron_link_name(stat::IRON_LINK[c][ring_np[c]]),
+                         ring_pp[c], stat::iron_link_name(stat::IRON_LINK[c][ring_pp[c]]),
+                         ring_hub[c] ? "hub" : "leaf", 10);
 #else
         fullmesh_ = all_ok;
         bfly_ok = NCARD == 4;
@@ -180,6 +247,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             const int np = NCARD - 1 - c, pp = c ^ 1;
             if (!edge[c][np] || !edge[np][c] || !edge[c][pp] || !edge[pp][c]) bfly_ok = false;
         }
+        if (NCARD == 4)
+            for (int c = 0; c < NCARD; ++c) { ring_np[c] = NCARD - 1 - c; ring_pp[c] = c ^ 1; }   // no link CLASS is knowable without NVML: the old index formula
 #endif
         std::string tbl = "fnx: P2P probe (devs";
         for (int c = 0; c < NCARD; ++c) tbl += " " + std::to_string(m.cards[c].dev);
@@ -251,6 +320,25 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         return p;
     };
 #endif
+    // FNX_RING_TOPO: which window-sum topology runs. "ring" (unset, the default) is today's path bit for bit:
+    // k_ring, or whatever the one-hop/peer switches pick. "bfly" is the two-step butterfly with the partners
+    // chosen at attach from the link classes. "5s" is the five-step reduction that crosses only the NVLink
+    // pairs and the PCIe x16 pair and carries fp16 pairs or fp32 words. With the gate UNSET the legacy FNX_BFLY
+    // switch keeps its old meaning (an explicit "ring" outranks it).
+    int ring_topo = 0;
+    if (const char* t = std::getenv("FNX_RING_TOPO")) {
+        if (!std::strcmp(t, "ring")) ring_topo = 0;
+        else if (!std::strcmp(t, "bfly")) ring_topo = 1;
+        else if (!std::strcmp(t, "5s")) ring_topo = 2;
+        else throw std::runtime_error("FNX_RING_TOPO: want ring, bfly or 5s, got '" + std::string(t) + "'");
+    }
+    if (ring_topo == 2 && !five_ok)
+        throw std::runtime_error("FNX_RING_TOPO=5s: this stand does not give the five-step shape (two hubs on the "
+                                 "PCIe x16 pair, one NVLink leaf each, every edge a live peer): the start stops here");
+    std::fprintf(stderr, "fnx: ring topo: %s%c",
+                 ring_topo == 2 ? "5s (the five-step sum over the NVLink pairs and the PCIe x16 pair)"
+                                : ring_topo == 1 ? "bfly (the two-step butterfly, attach-chosen partners)"
+                                                 : "ring (the default: today's path, unchanged; FNX_BFLY still selects the butterfly)", 10);
     const auto t_cards0 = std::chrono::steady_clock::now();   // everything above: the checks, the rope, the P2P probe
     for (int c = 0; c < NCARD; ++c) {
         const auto t_card = std::chrono::steady_clock::now();
@@ -388,7 +476,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-        if (peer_on && ((peer_parts & 1) || bfly_ok)) b->ring.pk = pxalloc((size_t) 4 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+        if (peer_on && ((peer_parts & 1) || bfly_ok || five_ok)) b->ring.pk = pxalloc((size_t) 4 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = (pedge_ag || (peer_on && (peer_parts & 2))) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
         b->att_ring.err = b->ring.err;
@@ -620,6 +708,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
         cb_[c]->ring.bfly = bfly_ok && cb_[c]->ring.pk != nullptr && !cb_[c]->ring.f32;
+        // the attach-chosen partners (link classes, not an index formula) and the five-step wiring: fp16 pairs
+        // AND fp32 words ride k_ring_5s (its pk slots hold two words a pair, exactly the pk allocation)
+        cb_[c]->ring.np = ring_np[c];
+        cb_[c]->ring.pp = ring_pp[c];
+        cb_[c]->ring.pp_np = ring_pp[c] >= 0 ? ring_np[ring_pp[c]] : -1;
+        cb_[c]->ring.is_hub = ring_hub[c];
+        cb_[c]->ring.five_s = five_ok && cb_[c]->ring.pk != nullptr;
+        for (int k = 0; k < 3; ++k) cb_[c]->ring.five_push[k] = five_push[k];
+        cb_[c]->ring.topo = ring_topo;
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");

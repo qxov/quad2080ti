@@ -208,9 +208,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(std::min(max_
             if (nhub != NCARD / 2) topo_ok = false;
             for (int c = 0; c < NCARD && topo_ok; ++c) {
                 const int np = ring_np[c], pp = ring_pp[c];
-                if (np < 0 || pp < 0 || ring_np[pp] != c) topo_ok = false;
-                else if (ring_hub[c]) { if (!ring_hub[np] || !ring_hub[pp]) topo_ok = false; }
-                else if (ring_hub[np] || ring_hub[pp]) topo_ok = false;
+                if (np < 0 || pp < 0 || ring_np[np] != c || ring_pp[pp] != c) topo_ok = false;
+                else if (ring_hub[c]) { if (ring_hub[np] || !ring_hub[pp]) topo_ok = false; }
+                else if (!ring_hub[np] || ring_hub[pp]) topo_ok = false;
             }
         }
         if (!topo_ok)

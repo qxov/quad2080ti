@@ -257,17 +257,19 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
     }
 }
 
-// Two-hop butterfly (FNX_BFLY) for this box's fast-link 4-cycle: NVLink 0<->3, 1<->2 and PCIe PHB 0<->1, 2<->3.
-// Step 1 exchanges the card's own word with its NVLink partner; step 2 exchanges the pair {own, partner} with the
-// PHB partner. Every transfer uses only NVLink or a PHB hop, so no SYS/UPI traffic is generated (the one-hop push
-// reaches one peer over NVLink and two over SYS). All reads are local mailbox reads, as in the one-hop push.
+// Two-hop butterfly (FNX_RING_TOPO=bfly, or FNX_BFLY) for this box's fast-link 4-cycle. The partners come from
+// the engine's attach-time choice (r.np, r.pp from the pinned link-CLASS table, stat::IRON_LINK): step 1
+// exchanges the card's own word with its NVLink partner np; step 2 exchanges the pair {own, partner} with the
+// PCIe partner pp (the x16 hop between the hubs, the x8 hop between the leaves). Every transfer uses only NVLink
+// or a PCIe pair, so no SYS/UPI traffic is generated (the one-hop push reaches one peer over NVLink and two over
+// SYS). All reads are local mailbox reads, as in the one-hop push.
 // Bit-exact with the one-hop push kernel (k_ring_a2a_push), NOT with the stream ring k_ring (that path rounds the
 // running partial after every hop; exactness is not a goal for this reduction).
 // Mailbox layout: [2 sets][NCARD sources][MAXT * N/2][2 words], word 0 the source's own, word 1 its NV partner's.
 __global__ void k_ring_bfl(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const int np = NCARD - 1 - g, pp = g ^ 1;   // NVLink partner, PHB partner (this box's topology)
+    const int np = r.np, pp = r.pp;   // NVLink partner, PCIe partner (chosen at attach from the link classes)
     const size_t slot = (size_t) MAXT * NP * 2, set_sz = (size_t) NCARD * slot;
     const size_t off = (size_t) (tag & 1) * set_sz;
     unsigned long long* mine = (unsigned long long*) r.pk + off;
@@ -293,12 +295,86 @@ __global__ void k_ring_bfl(Ring r, float* x, int T, const unsigned* tagp, int ca
         vv[g] = h2f(word);
         vv[np] = h2f(wnp);
         vv[pp] = h2f(wpp);
-        vv[NCARD - 1 - pp] = h2f(wnpp);
+        vv[r.pp_np] = h2f(wnpp);   // pp's own NVLink partner relayed this word through pp
         float2 sum = vv[0];
 #pragma unroll
         for (int src = 1; src < NCARD; ++src) sum = add2(sum, vv[src]);
         x[2 * e] = sum.x;
         x[2 * e + 1] = sum.y;
+    }
+}
+
+// The five-step sum (FNX_RING_TOPO=5s): the operator's reduction for this box, using only the two NVLink pairs
+// and the PCIe x16 pair. CUDA visible indices C0..C3 = nv3, nv0, nv1, nv2: the HUBS are C1, C2 (nv0, nv1, the
+// x16 PHB pair) and the LEAVES C0, C3 (nv3, nv2), each hanging off its hub's NVLink bridge (C0<->C1, C3<->C2).
+// Per element (row t, pair p) and per parity set of the tag:
+//   stage 1  each leaf sends its partial to its hub over NVLink        (C0 -> C1, C3 -> C2): mailbox slot 0
+//   stage 2  the hub folds its pair locally                            (own + the leaf's)
+//   stage 3  the hubs exchange their folded sums over the x16 hop      (C1 <-> C2):            slot 1
+//   stage 4  the hubs fold the finished sum locally                    (S1 + S2)
+//   stage 5  each hub sends the finished sum back over NVLink          (C1 -> C0, C2 -> C3):   slot 2
+// No element ever crosses the x8 PHB pair (C0<->C3) or a SYS/UPI pair: stage 1/5 only over the NVLink bridges,
+// stage 3 only over C1<->C2. Carries fp16 pairs AND fp32 words (the DF2/HC tiles that run FNX_RING_F32); the
+// x16 hop carries one rounded fp16 pair (or two fp32 words) per element, half the pairs of the four-way push.
+// The LL discipline is the ring's own: value | tag << 32 per word (rput / rput32), the tagged word is its own
+// flag (rtake / rtake1 / the same 4e9-cycle patience), two sets by tag parity, err bit 1 for a peer that never
+// came and bit 2 for a value out of range. Mailbox: pk as k_ring_bfl's [2 sets][NCARD slots][MAXT * N/2 * 2
+// words]; a slot is used for ONE message kind here (0 the leaf's partial, 1 a hub's folded sum, 2 the finished
+// sum), fp16 one word a pair, fp32 two (words 2i, 2i + 1) - exactly the pk allocation.
+// Every wait reads a LOCAL mailbox wherever the writer could push (r.five_push[stage]): the reader pulls with a
+// remote LOAD only where the engine's live P2P table has no push direction for that edge (the probe proved this
+// box's four edges both ways, so on this stand all three stages push and no wait is remote).
+template <bool F32>
+__global__ void k_ring_5s(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool hub = r.is_hub;
+    const int p1 = r.np;                 // hub: my leaf; leaf: my hub
+    const int p3 = r.pp;                 // hub: the other hub (the x16 pair)
+    const size_t slot = (size_t) MAXT * NP * 2, set_sz = (size_t) NCARD * slot;
+    const size_t off = (size_t) (tag & 1) * set_sz;
+    unsigned long long* mine = (unsigned long long*) r.pk + off;
+    auto put = [&](unsigned long long* p, float2 v) {
+        if constexpr (F32) rput32(p, v, tag, r.err);
+        else rput(p, v, tag, r.err);
+    };
+    auto take = [&](const unsigned long long* p) {
+        if constexpr (F32) return make_float2(rtake1(p, tag, r.err), rtake1(p + 1, tag, r.err));
+        else return rtake(p, tag, r.err);
+    };
+    for (int e = tid; e < T * NP; e += n) {
+        if (*(volatile const unsigned*) r.err & 1u) return;   // a peer never came: do not wait out every element's timeout
+        const int t = e / NP, p = e % NP;
+        const float2 v = ring_x2(x, m, T, t, p);
+        const size_t b = (size_t) e * (F32 ? 2 : 1);
+        if (hub) {
+            // stages 1 and 2: the leaf's partial (pushed into my slot 0, or its word pulled from its own mailbox)
+            const float2 lv = take(r.five_push[0] ? mine + 0 * slot + b
+                                                  : (const unsigned long long*) r.peer_pk[p1] + off + 0 * slot + b);
+            const float2 s = add2(v, lv);
+            // stage 3: my folded sum to the other hub over the x16 hop: pushed into its slot 1, or staged in mine
+            // for its pull; either way it waits on a word with my tag
+            if (r.five_push[1]) put((unsigned long long*) r.peer_pk[p3] + off + 1 * slot + b, s);
+            else put(mine + 1 * slot + b, s);
+            const float2 so = take(r.five_push[1] ? mine + 1 * slot + b
+                                                  : (const unsigned long long*) r.peer_pk[p3] + off + 1 * slot + b);
+            // stage 4: the finished sum. Stage 5: push it into my leaf's slot 2, or stage it in mine for its pull
+            const float2 f = add2(s, so);
+            if (r.five_push[2]) put((unsigned long long*) r.peer_pk[p1] + off + 2 * slot + b, f);
+            else put(mine + 2 * slot + b, f);
+            x[2 * e] = f.x;
+            x[2 * e + 1] = f.y;
+        } else {
+            // stage 1: my partial to my hub over NVLink (push), or staged here for the hub's pull
+            if (r.five_push[0]) put((unsigned long long*) r.peer_pk[p1] + off + 0 * slot + b, v);
+            else put(mine + 0 * slot + b, v);
+            // stages 2..4 run on the hub; stage 5: the finished sum back over NVLink (its push into my slot 2,
+            // or its staged word in its own mailbox that I pull)
+            const float2 f = take(r.five_push[2] ? mine + 2 * slot + b
+                                                 : (const unsigned long long*) r.peer_pk[p1] + off + 2 * slot + b);
+            x[2 * e] = f.x;
+            x[2 * e + 1] = f.y;
+        }
     }
 }
 
@@ -505,13 +581,21 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
     }
 #endif
-    if (r.bfly && T <= MAXT) {
-        static const int use = (int) env_int("FNX_BFLY", 0);
-        if (use) {
-            k_ring_bfl<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
-            ck_launch("ring_sum (butterfly)");
-            return;
-        }
+    // FNX_RING_TOPO (parsed once at attach, carried in the Ring): 0 ring (unset or "ring": exactly the pre-gate
+    // path below), 1 "bfly" (the butterfly, partners from the attach-time link classes), 2 "5s" (the five-step
+    // sum over the NVLink pairs and the x16 pair, fp16 or fp32 words). With the gate unset the legacy FNX_BFLY
+    // switch behaves as before; an explicit "ring" outranks it.
+    if (r.topo == 2 && r.five_s && T <= MAXT) {
+        if (r.f32) k_ring_5s<true><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        else k_ring_5s<false><<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum (five-step)");
+        return;
+    }
+    static const int bfly_legacy = (int) env_int("FNX_BFLY", 0);
+    if (r.bfly && T <= MAXT && (r.topo == 1 || (r.topo == 0 && bfly_legacy))) {
+        k_ring_bfl<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum (butterfly)");
+        return;
     }
     if (r.peer && T <= MAXT) {
         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);

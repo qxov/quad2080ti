@@ -275,6 +275,10 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err,
               " of " + std::to_string(L_);
         return false;
     }
+    if (is_shard_ && (shard_.l1 == L_) != shard_.sel) {   // the last layer's finish convolution writes fn_, which only the head reads
+        err = "dflash2: the shard that runs the drafter's last layer must be the one that runs the head and the selector";
+        return false;
+    }
     if (!is_shard_) { shard_.l0 = 0; shard_.l1 = L_; shard_.fc = shard_.sel = true; }   // the whole drafter is its own single shard
     // FNX_DF2_SPLIT: keep only this shard's tensors and pack them from 0 (the pack's own offsets stay in file_off for the
     // read below).  Safe because a tiled matrix keeps its qs plane and its d plane inside its own bytes, and every user
@@ -621,7 +625,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
 bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err) {
     using namespace kernels;
     try {
-        for (int l = 0; l < L_; ++l) {
+        for (int l = shard_.l0; l < shard_.l1; ++l) {   // FNX_DF2_SPLIT: the layers this shard's card holds (the whole drafter: all of them)
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd);
@@ -642,17 +646,26 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     if (skip_part("ctx")) return true;
     try {
         const int tap_n = (int) taps_.size() * N_;
+        // the context rows as u64 words: the planar int8 codes and their block scales
+        const MbPart rows[2] = {{xqc_, (unsigned) n * (unsigned) tap_n / 8u}, {xdc_, (unsigned) n * ((unsigned) tap_n / 32u) * 4u / 8u}};
         if (rope) df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
         stamp("df2_rope_table");
-        df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
-        stamp("df2_quant_rows");
-        gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_);
-        stamp("gemm:fc");
-        df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, xqc_, xdc_, cs);
-        stamp("df2_rms_quant");
-        if (log_on_) {   // the ring log: these codes and scales are all the K/V of the five layers are made from (see begin_request)
-            cudaMemcpyAsync(h_logq_, xqc_, (size_t) n * N_, cudaMemcpyDeviceToHost, cs);
-            cudaMemcpyAsync(h_logd_, xdc_, (size_t) n * (N_ / 32) * 4, cudaMemcpyDeviceToHost, cs);
+        if (shard_.fc) {   // the entry card: the taps are its own, and every card above it takes the rows quantized here
+            df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
+            stamp("df2_quant_rows");
+            gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_);
+            stamp("gemm:fc");
+            df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, xqc_, xdc_, cs);
+            stamp("df2_rms_quant");
+            if (log_on_) {   // the ring log: these codes and scales are all the K/V of the five layers are made from (see begin_request)
+                cudaMemcpyAsync(h_logq_, xqc_, (size_t) n * N_, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(h_logd_, xdc_, (size_t) n * (N_ / 32) * 4, cudaMemcpyDeviceToHost, cs);
+            }
+            if (mb_has_out()) { mb_send(true, rows, 2, cs); stamp("mb_publish"); }
+        } else {           // FNX_DF2_SPLIT: the other cards' K/V projections read the entry card's rows
+            if (!mb_has_in()) throw std::runtime_error("dflash2: a shard without the fc has no mailbox to take its context rows from");
+            mb_recv(true, rows, 2, cs);
+            stamp("mb_take");
         }
         if (!record_kv(n, cs, xqc_, xdc_, d_meta_ + 0, err)) return false;
     } catch (const std::exception& e) {
@@ -666,13 +679,23 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     using namespace kernels;
     try {
         const int B = kRows;
+        // the block's boundary tile, as u64 words: the residual rows, the next layer's normed rows, and both
+        // quantized forms the next shard's first GEMM and convolution read
+        const MbPart tile[4] = {{h_, (unsigned) B * (unsigned) N_ * 4u / 8u}, {xn_, (unsigned) B * (unsigned) N_ * 4u / 8u},
+                                {xqp_, (unsigned) B * (unsigned) N_ / 8u}, {xdp_, (unsigned) B * ((unsigned) N_ / 32u) * 4u / 8u}};
         if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         stamp("df2_rope_table");
-        embed_(d_meta_ + 24, B, h_, cs);
-        stamp("embed_");
-        df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
-        stamp("df2_rms_quant");
-        for (int l = 0; l < L_; ++l) {
+        if (shard_.index == 0) {   // the entry card: the block starts from the anchor's embedding
+            embed_(d_meta_ + 24, B, h_, cs);
+            stamp("embed_");
+            df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
+            stamp("df2_rms_quant");
+        } else {                   // FNX_DF2_SPLIT: the card below published its last layer's finish convolution
+            if (!mb_has_in()) throw std::runtime_error("dflash2: a shard without the block's front has no mailbox to take it from");
+            mb_recv(false, tile, 4, cs);
+            stamp("mb_take");
+        }
+        for (int l = shard_.l0; l < shard_.l1; ++l) {   // FNX_DF2_SPLIT: the layers this shard's card holds
             const std::string p = "layers." + std::to_string(l) + ".";
             const float* base_a = f32(p + "attention_conv.base_kernel");
             const float* base_m = f32(p + "mlp_conv.base_kernel");
@@ -710,6 +733,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + 320, 640, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
+        if (mb_has_out()) { mb_send(false, tile, 4, cs); stamp("mb_publish"); }   // FNX_DF2_SPLIT: the card above reads back h_, xn_ and the two quantized forms
+        if (!shard_.sel) return true;   // FNX_DF2_SPLIT: the head, the top-k and the candidate selector run on one card
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
@@ -1177,7 +1202,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         const char* e = std::getenv("STRATA_DF2_CTX_BATCH");
         return !(e && e[0] == '0');
     }();
-    if (batch_on && n > kRows && prof_ == nullptr && ensure_ctx_batch(err)) {
+    // FNX_DF2_SPLIT: the zero-sync batched path stays out of the sharded round: it runs the fc and all five layers on one
+    // stream, and the shards exchange their rows through the mailbox instead.  The chunked loop below is the same work in
+    // pieces of kRows, which is also the most a tile carries.
+    if (batch_on && n > kRows && prof_ == nullptr && !is_shard_ && ensure_ctx_batch(err)) {
         auto* cb = ctx_batch_;
         constexpr int B = CtxBatch::kB;
         h_meta_[18] = epoch_;
@@ -1258,6 +1286,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         const int m = (int) std::min<int64_t>(kRows, n - r0);
         for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + r0 + i);
         h_meta_[18] = epoch_;
+        if (is_shard_) h_meta_[20] = (int32_t) next_mb_tag();   // FNX_DF2_SPLIT: one exchange a chunk, the same tag on every shard of the lane
         std::atomic_thread_fence(std::memory_order_seq_cst);
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
         log_stage(pos0 + r0, m);
@@ -1276,6 +1305,7 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     const OnDevice on_device(device_);
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
     h_meta_[18] = epoch_;
+    if (is_shard_) h_meta_[20] = (int32_t) next_mb_tag();   // FNX_DF2_SPLIT: the same tag on every shard of the lane
     std::atomic_thread_fence(std::memory_order_seq_cst);
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     log_stage(pos0, (int) n);
@@ -1319,7 +1349,9 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
-    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    if (is_shard_) h_meta_[20] = (int32_t) next_mb_tag();   // FNX_DF2_SPLIT: this round's exchange tag (every shard of the lane takes the same one)
+    if (h_out_ != nullptr)
+        for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
@@ -1352,10 +1384,15 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
-    for (int i = 0; i < kDrafts; ++i) {
-        const bool made = i < ndraft_;
-        drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
-        if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+    if (mb_take_failed() && (mb_timeouts_ & 63ull) == 1)   // FNX_DF2_SPLIT: a shard whose partner never launched: loud, and the round is dropped
+        std::fprintf(stderr, "strata dflash2: shard %d: %llu rounds where the card below did not hand its activations over in time (their drafts are junk, the verify decides)\n",
+                     shard_.index, (unsigned long long) mb_timeouts_);
+    if (drafts != nullptr) {   // FNX_DF2_SPLIT: only the shard that ran the selector has picks to read
+        for (int i = 0; i < kDrafts; ++i) {
+            const bool made = i < ndraft_;
+            drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
+            if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+        }
     }
     if (timing_) {
         float ms = 0;

@@ -456,6 +456,28 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K
     const bool df2 = e_.df2_on();
     const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
+    // FNX_OV_ORDER (the greedy solo path only): enqueue draft #1 first and let the emit and the commit run inside
+    // the GPU time it covers. The draft's inputs (the kept window rows in R, the tokens, the context) are all
+    // ready before the emit, and commit's copies relocate the kept rows' state, which the draft's reads never
+    // touch; the stream order on b.st stays as it was, and an enqueued draft stays exactly the one the original
+    // order would have enqueued (the pre-scan's done decision matches the emit loop's).
+    const bool ov = !sample && !df2 && env_num("FNX_OV_ORDER", 0) != 0.0;
+    // FNX_SEAM_LOG=path: metrology only. One CSV row a round, pricing the round seam: verify (its embed, launch,
+    // GPU span and host total), the accept counters, the emit, the commit, draft #1, the lookup, the MTP chain.
+    std::FILE* seam = std::getenv("FNX_SEAM_LOG") ? std::fopen(std::getenv("FNX_SEAM_LOG"), "a") : nullptr;
+    std::chrono::steady_clock::time_point tv2{}, ta{}, te{}, tc{}, td1{}, tlk{}, tch{};
+    double seam_verify = 0.0, seam_embed = 0.0, seam_launch = 0.0, seam_gpu = 0.0, seam_commit = 0.0, seam_draft1 = 0.0;
+    if (seam)
+        std::fputs("round,T,verify_ms,embed_ms,launch_ms,gpu_ms,accept_ms,emit_ms,commit_ms,draft1_ms,lookup_ms,chain_ms,seam_ms,note\n", seam);
+    auto seamrow = [&](int T_, const char* note) {
+        if (!seam) return;
+        auto msb = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::fprintf(seam, "%lld,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s\n",
+                     (long long) st.rounds, T_, seam_verify, seam_embed, seam_launch, seam_gpu,
+                     msb(tv2, ta), msb(ta, te), seam_commit, seam_draft1, msb(td1, tlk), msb(tlk, tch), msb(tv2, tch), note);
+        std::fflush(seam);
+    };
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -484,9 +506,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 if (f) std::fclose(f);
             }
         }
-        st.verify_ms += ms_since(tv);
+        const double v_ms = ms_since(tv);
+        st.verify_ms += v_ms;
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
+        tv2 = std::chrono::steady_clock::now();
+        seam_verify = v_ms, seam_embed = e_.last_embed_ms, seam_launch = e_.last_launch_ms, seam_gpu = e_.last_gpu_ms;
         int n = 1;
         if (!sample) {
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
@@ -549,6 +574,90 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 }
             }
         }
+        ta = std::chrono::steady_clock::now();
+        if (ov) {
+            // the FNX_OV_ORDER round tail: context and x first (the original does that right after commit, and
+            // nothing between reads ctx but pen_seq and the lookup), then draft #1 goes onto the cards, then the
+            // emit and the commit land inside its GPU time, then finish hands back d1 and the round continues
+            // exactly as the original's would.
+            ctx.insert(ctx.end(), o.begin(), o.begin() + n);
+            x = o[n - 1];
+            mtp_round = false;
+            std::vector<int> pen_seq;
+            if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - (size_t) s.pen_last_n : ctx.begin(), ctx.end());
+            bool pre_done = false;   // the emit loop's stop decision, pre-scanned: an extra enqueued draft would move the ring tags
+            for (int j = 0; j < n; ++j)
+                if (is_eos(o[j]) || produced + j + 1 >= max_new) { pre_done = true; break; }
+            Engine::Penalties::Row pen;
+            if (!pre_done) {
+                if (pen_drafts) pen = penalty_row(pen_seq, s);
+                e_.draft_begin(n, true, 0, std::vector<int>(o.begin(), o.begin() + n), p, pen_drafts ? &pen : nullptr, false);
+            }
+            const auto tdb = std::chrono::steady_clock::now();
+            int used = 0;
+            bool done = false;
+            for (int j = 0; j < n && !done; ++j) {
+                emit(o[j]);
+                ++used;
+                ++st.generated;
+                ++produced;
+                if (is_eos(o[j])) {
+                    fin = Finish::stop;
+                    done = true;
+                } else if (produced >= max_new) {
+                    fin = Finish::length;
+                    done = true;
+                }
+            }
+            te = std::chrono::steady_clock::now();
+            tc = std::chrono::steady_clock::now();
+            e_.commit(used);
+            seam_commit = ms_since(tc);
+            st.commit_ms += seam_commit;
+            ++st.rounds;
+            st.drafts_offered += (long) drafts.size();
+            st.drafts_accepted += used - 1;
+            if (done) {
+                td1 = tlk = tch = te; seamrow(n, "done");
+                break;
+            }
+            Dist q1;
+            int d1 = 0;
+            if (!pre_done) {
+                d1 = e_.draft_finish(false);
+                seam_draft1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdb).count();
+                st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+            } else {   // cannot happen: pre_done and done agree - keep it loud just in case
+                throw std::runtime_error("FNX_OV_ORDER: the pre-scan and the emit disagreed about the stop");
+            }
+            td1 = std::chrono::steady_clock::now();
+            if (!speculate) {
+                drafts.clear(), qs.clear();
+                tlk = tch = td1; seamrow(n, "ov-nospec");
+                continue;
+            }
+            drafts = lookup(ctx, d1);
+            qs.assign(drafts.size(), Dist{});
+            tlk = std::chrono::steady_clock::now();
+            if (!drafts.empty()) {
+                ++st.lookup_rounds;
+                qs[0] = std::move(q1);
+                tch = tlk; seamrow(n, "ov-lookup");
+                continue;
+            }
+            const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));
+            mtp_round = true;
+            drafts = {d1}, qs = {std::move(q1)};
+            for (int j = 1; j < k; ++j) {
+                if (pen_drafts) pen_seq.push_back(drafts.back());
+                Dist q;
+                drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
+                qs.push_back(std::move(q));
+            }
+            tch = std::chrono::steady_clock::now();
+            seamrow(n, "ov-mtp");
+            continue;
+        }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
         int used = 0;
         bool done = false;
@@ -565,15 +674,17 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 done = true;
             }
         }
-        const auto tc = std::chrono::steady_clock::now();
+        te = std::chrono::steady_clock::now();
+        tc = std::chrono::steady_clock::now();
         e_.commit(used);
-        st.commit_ms += ms_since(tc);
+        seam_commit = ms_since(tc);
+        st.commit_ms += seam_commit;
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
-        if (done) break;
+        if (done) { td1 = tlk = tch = te; seamrow((int) rows.size(), "done"); break; }
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
@@ -610,15 +721,20 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         Dist q1;
         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        td1 = std::chrono::steady_clock::now();
+        seam_draft1 = e_.last_draft_ms;
         if (!speculate) {
             drafts.clear(), qs.clear();
+            tlk = tch = td1; seamrow((int) rows.size(), "nospec");
             continue;
         }
         drafts = lookup(ctx, d1);
         qs.assign(drafts.size(), Dist{});
+        tlk = std::chrono::steady_clock::now();
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
             ++st.lookup_rounds;
             qs[0] = std::move(q1);
+            tch = tlk; seamrow((int) rows.size(), "lookup");
             continue;
         }
         // the MTP chain: each draft from the draft layer's own row for the one before
@@ -633,10 +749,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
             qs.push_back(std::move(q));
         }
+        tch = std::chrono::steady_clock::now();
+        seamrow((int) rows.size(), "mtp");
     }
     prompt_.clear();
     timing_ = nullptr;
     st.decode_ms = ms_since(t0);
+    if (seam) std::fclose(seam);
     return fin;
 }
 

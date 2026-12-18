@@ -99,6 +99,13 @@ public:
     // the draft head's TOPK_N highest (penalized) logits for that token into last_draft_cands as top_tokens() gives them
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
+    // FNX_OV_ORDER: draft() split at its sync point. draft_begin() runs the host-side prep and enqueues the draft
+    // graph and its D2H copies; draft_finish() syncs and merges the cards' argmax. The bytes on the card and the
+    // returned draft are exactly draft()'s - what changes is only that the caller can slot host-side work between
+    // the two. draft() itself is begin and finish back to back.
+    int draft_begin(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
+                    bool cands = false);
+    int draft_finish(bool cands = false);
     // FNX_BATCH_DRAFT: draft() for several lanes in one draft-layer window (greedy, no penalties): lane reqs[i].lane's reqs[i].T rows (source rows as draft() takes them,
     // tokens and cells from pos0), the rows of the lanes one after the other (at most MAXT in all). Returns each lane's draft (for the token after its last row).
     // The window runs eagerly. A chained step (from_main false) takes its source row from the batch before: src_row is the row's index in THAT window. The engine's
@@ -474,6 +481,12 @@ private:
     // draft(), from per-card source rows (T rows of D on each card)
     int draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                    const Penalties::Row* pen = nullptr, bool cands = false);
+    // the two halves of draft_rows (FNX_OV_ORDER): pre ends right after the per-card launch, post starts at the sync
+    void draft_rows_pre(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
+                        const Penalties::Row* pen, bool cands);
+    int draft_rows_post(bool cands);
+    std::chrono::steady_clock::time_point draft_t0_;
+    int draft_pending_ = 0;   // the T of a begun-but-not-finished draft (FNX_OV_ORDER), 0 when none is pending
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);

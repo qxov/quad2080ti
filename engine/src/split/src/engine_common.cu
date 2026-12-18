@@ -1496,14 +1496,41 @@ int Engine::draft(int T, bool from_main, int src_row, const std::vector<int>& to
     return draft_rows(src, T, tokens, pos0, pen, cands);
 }
 
+// FNX_OV_ORDER: the two faces of draft(). draft_begin enqueues and returns 0; the draft itself comes from
+// draft_finish. Between them the caller may run host work - the card's queue and bytes are exactly draft()'s.
+int Engine::draft_begin(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen,
+                        bool cands) {
+    if (draft_pending_) throw std::runtime_error("draft_begin: a draft is already begun");
+    if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
+    if (!h_.R0) throw std::runtime_error("draft: no window has run (it drafts from a window's rows)");
+    if (src_row < 0 || src_row + T > MAXT) throw std::runtime_error("draft: source rows out of range");
+    std::vector<const float*> src;
+    for (CardBuf* b : cb_) src.push_back(draft_src(*b, from_main) + (size_t) src_row * ROW_W);
+    draft_pending_ = T;
+    draft_rows_pre(src, T, tokens, pos0, pen, cands);
+    return 0;
+}
+
+int Engine::draft_finish(bool cands) {
+    if (!draft_pending_) throw std::runtime_error("draft_finish: no draft was begun");
+    draft_pending_ = 0;
+    return draft_rows_post(cands);
+}
+
 int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                        const Penalties::Row* pen, bool cands) {
+    draft_rows_pre(src, T, tokens, pos0, pen, cands);
+    return draft_rows_post(cands);
+}
+
+void Engine::draft_rows_pre(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
+                            const Penalties::Row* pen, bool cands) {
     if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
     if (T < 1 || T > MAXT || (int) tokens.size() != T) throw std::runtime_error("draft: 1..MAXT rows, one token each");
     if (pos0 < 0 || pos0 + T > max_ctx_) throw std::runtime_error("draft: cells out of the context");
     ensure_pages(pos0 + T);
     if (!h_.mtp_emb) throw std::runtime_error("draft: mtp_attach first");
-    const auto t0 = std::chrono::steady_clock::now();
+    draft_t0_ = std::chrono::steady_clock::now();
     // the tokens' embeddings (Q8_0 rows of the main table; the token after row t sits at cell pos0 + t + 1)
     for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
     h_.mtp_ctl[0] = pos0;
@@ -1571,6 +1598,9 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             ck(cudaMemcpyAsync(h_.mtp_tk_err + c, b.mtp_tk_err, 4, cudaMemcpyDeviceToHost, b.st), "draft top err");
         }
     });
+}
+
+int Engine::draft_rows_post(bool cands) {
     unsigned err = 0;
     float gpu_ms = 0.f;
     for (int c = 0; c < NCARD; ++c) {
@@ -1599,7 +1629,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         });
         last_draft_cands.resize(TOPK_N);
     }
-    last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - draft_t0_).count();
     return mtp_->vocab[h_.bi[best]];
 }
 

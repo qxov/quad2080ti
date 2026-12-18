@@ -90,6 +90,9 @@ struct HcArgs {
     // FNX_HC_SPLIT: 0 the whole read in one launch (the barriers), 1 only the down part, 2 only the reduce and the up
     // part (the down part ran in an earlier launch on the same stream, so part / ssp are visible and no barrier is needed)
     int phase = 0;
+    // FNX_HC_PROFILE: the profile buffer's row count (hc_prepare: the widest grid any launch on this card can have, so
+    // the launch's aggregate tail sits past every shape's blocks). 0 without FNX_HC_PROFILE
+    unsigned prof_rows = 0;
 };
 
 __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
@@ -178,6 +181,29 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
     // FNX_HC_PROFILE: per-phase clock64 stamps, thread 0 only, synced so the thread is at the phase boundary
     unsigned long long c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0;
+    // One profiled launch's six readings, by thread 0 at its end: the block's own row [blockIdx][6], and its five phase
+    // deltas added to the card's running sums at [prof_rows*6 + 2 .. +6]. Block 0 also records the launch's T at +0, its
+    // count at +1, its form at +7 (bit 0 the one-barrier form, bit 1 the flat down part, bit 2 the split's second
+    // launch) and its own block count at +8. A block's readings share one SM's counter, so its phase's delta is one
+    // trustworthy number; summing them over the grid and dividing by the launches needs no extra synchronization.
+    // hc_profile_summary (khc.cu) reads the tail and clears the five sums.
+    const auto prof_put = [&](unsigned long long x0, unsigned long long x1, unsigned long long x2, unsigned long long x3,
+                              unsigned long long x4, unsigned long long x5) {
+        unsigned long long* p = a.prof + (size_t) blockIdx.x * 6;
+        p[0] = x0, p[1] = x1, p[2] = x2, p[3] = x3, p[4] = x4, p[5] = x5;
+        const size_t tail = (size_t) (a.prof_rows ? a.prof_rows : gridDim.x) * 6;
+        atomicAdd(a.prof + tail + 2, x1 - x0);   // down
+        atomicAdd(a.prof + tail + 3, x2 - x1);   // the first barrier
+        atomicAdd(a.prof + tail + 4, x3 - x2);   // reduce
+        atomicAdd(a.prof + tail + 5, x4 - x3);   // the second barrier
+        atomicAdd(a.prof + tail + 6, x5 - x4);   // up
+        if (blockIdx.x == 0) {
+            a.prof[tail] = (unsigned long long) T;
+            a.prof[tail + 1] = atomicAdd(a.prof + tail + 1, 1ull) + 1ull;
+            a.prof[tail + 7] = (unsigned long long) ((ONE ? 1 : 0) | (FLAT ? 2 : 0) | (a.phase == 2 ? 4 : 0));
+            a.prof[tail + 8] = (unsigned long long) gridDim.x;
+        }
+    };
     if (a.prof) { __syncthreads(); if (t == 0) c0 = clock64(); }
     int vb = blockIdx.x;
     // FNX_HC_SPLIT phase 2: the down part ran in the earlier launch, so straight to the reduce and the up part; the
@@ -409,8 +435,12 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     }
     } while (WALK && (vb += grid) < H_BLOCKS);
     // FNX_HC_SPLIT phase 1: the down half ends here; the reduce and the up part follow in a later launch on the same
-    // stream, whose ordering is the publish the grid barrier used to be
-    if (a.phase == 1) return;
+    // stream, whose ordering is the publish the grid barrier used to be. FNX_HC_PROFILE: this launch's whole life is the
+    // down part, so its four later phases are stamped at the same reading and their deltas come out 0.
+    if (a.phase == 1) {
+        if (a.prof) { __syncthreads(); if (t == 0) { c1 = clock64(); c2 = c3 = c4 = c5 = c1; prof_put(c0, c1, c2, c3, c4, c5); } }
+        return;
+    }
     if (a.prof) { __syncthreads(); if (t == 0) c1 = clock64(); }
     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
@@ -578,48 +608,42 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
     }
     } while (WALK && (vb += grid) < H_BLOCKS);
-    if (a.prof) { __syncthreads(); if (t == 0) {
-        c5 = clock64();
-        unsigned long long* p = a.prof + (size_t) blockIdx.x * 6;
-        p[0] = c0, p[1] = c1, p[2] = c2, p[3] = c3, p[4] = c4, p[5] = c5;
-        // per-launch sums over the grid at [g*6+2 .. +6], the launch counter at [g*6+1]: what hc_profile_summary turns
-        // into a per-launch mean. A block's own clock64 readings share a SM's counter, so its phase's delta is one
-        // trustworthy number; summing them over the grid and dividing by the launches needs no extra synchronization
-        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 2), c1 - c0);
-        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 3), c2 - c1);
-        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 4), c3 - c2);
-        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 5), c4 - c3);
-        atomicAdd((unsigned long long*) (a.prof + (size_t) gridDim.x * 6 + 6), c5 - c4);
-        if (blockIdx.x == 0) {   // [g*6+0] = last launch's T, [g*6+1] = launch counter
-            a.prof[(size_t) gridDim.x * 6] = (unsigned long long) T;
-            a.prof[(size_t) gridDim.x * 6 + 1] = (unsigned long long) (atomicAdd((unsigned*) (a.prof + (size_t) gridDim.x * 6 + 1), 1u) + 1u);
-        }
-    } }
+    if (a.prof) { __syncthreads(); if (t == 0) { c5 = clock64(); prof_put(c0, c1, c2, c3, c4, c5); } }
 }
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); flat: its two-barrier form with the down part's
 // flat windows (also T <= 8, and only worth it when the grid is short of H_BLOCKS, which is what makes the walk).
-// split (FNX_HC_SPLIT): two launches with no grid barrier at all, the down part then the one form's reduce + up part.
-// grid: the card's, from hc_prepare
+// split (FNX_HC_SPLIT up to 8 rows, FNX_HC_T16_SPLIT for 9..MAXT): two launches with no grid barrier at all, the down
+// part then the one form's reduce + up part. grid: the card's, from hc_prepare
 template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, bool flat, bool split = false) {
+    if (split) {
+        // Every one of the H_BLOCKS shares runs once, in its own block: no spin barrier, and no walk's second turn (12 of
+        // the 80 shares twice over on a 68-SM card). The down half lands part / ssp, and the stream's ordering hands them
+        // to the reduce + up half; the reduce is the one form's, redone in each block (the same sums in the same order,
+        // so the same mixed and inject bits as the single launch). The grid is H_BLOCKS, not the card's: nothing waits
+        // for residency, so the surplus blocks simply start when an SM frees. prof stays on: each half stamps its own
+        // row and adds its own five deltas, so a split read counts as two launches (the down half's four later phases are
+        // 0, and the one form's reduce rides in the second half's up column).
+        HcArgs d = a, u = a;
+        d.phase = 1, u.phase = 2;
+        k_hc<T, true, false, false><<<H_BLOCKS, H_DT, 0, st>>>(d);
+        k_hc<T, true, false, false><<<H_BLOCKS, H_DT, 0, st>>>(u);
+        return;
+    }
     if constexpr (T <= 8) {
-        if (split) {
-            // FNX_HC_SPLIT: every one of the 80 shares runs once, in its own block, no spin barrier, no walk's second
-            // turn: the down half lands part / ssp, stream ordering hands them to the reduce + up half. The reduce is
-            // the one form's, redone in each block (its sums are the same ones); prof stamps are off, they would
-            // describe the two halves against one launch's phase table
-            HcArgs d = a, u = a;
-            d.phase = 1, u.phase = 2;
-            d.prof = u.prof = nullptr;
-            k_hc<T, true, false, false><<<H_BLOCKS, H_DT, 0, st>>>(d);
-            k_hc<T, true, false, false><<<H_BLOCKS, H_DT, 0, st>>>(u);
-            return;
-        }
         // Flat pays off only on wide windows: one launch of each form in the harness measured grouped -> flat -3.0% at
         // T 2, -1.6% at T 4, -13.2% at T 6, -7.0% at T 8, and the no-spec ruler (T 1) measured a whole round 12.33 ms in
         // the one form against 12.88 ms in the flat one. The window count does not explain it (it follows the read's
         // rows, 68 either way): the flat form's two slots cost shared memory and a barrier a narrow read cannot
-        // amortize. Take it from T 5 up, which is where the engine's verify windows actually live.
+        // amortize. Take it from T 5 up, which is where the engine's verify windows actually live. And it cannot reach
+        // far: its two slots put the block's static shared memory at 5'440 * T bytes (xs 4'096, xq 1'024, xd 128, red
+        // 192) - ptxas measured 48'960 B at T 9, still inside the 49'152 a block gets without a dynamic-shared-memory
+        // opt-in, and 54'400 B at T 10, past that budget and with only 11'136 B left of one block per SM's 64 KiB;
+        // T 13's 70'720 B would not fit one block at all. (What a 54 KB static block does at launch was not measured:
+        // no GPU ran here, so the flat form simply stays gated to T <= 8.) FNX_HC_T16_SPLIT takes the split form for
+        // the wider windows instead: one slot, 2'720 * T bytes, and ptxas gives k_hc<16,true,false,false> 43'520 B of
+        // shared memory in 78 registers - the same budget as the grouped k_hc<16,false,false,false> it replaces
+        // (43'520 B, 80 registers).
         if (flat && !one && grid < H_BLOCKS && T >= 5) {
             k_hc<T, false, true, true><<<grid, H_DT, 0, st>>>(a);
             return;

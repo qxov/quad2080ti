@@ -77,6 +77,7 @@ constexpr int BATCH_FIXED = 2;                   // FNX_BATCH_FIXED: every lane 
 constexpr int RR_BF16 = 1;                       // FNX_RR_BF16: the router reads bf16 rows (kmoe.cu)
 constexpr int HC640 = 1;                         // FNX_HC640: the hc read's 640-column, 64-share shape (khc.cu)
 constexpr int HC_SPLIT = 1;                      // FNX_HC_SPLIT: the hc read as two launches for T<=8 (khc.cu)
+constexpr int HC_T16_SPLIT = 0;                  // FNX_HC_T16_SPLIT: the same two-launch hc read for the wider windows, T 9..MAXT (khc.cu; 0 keeps the grouped two-barrier read). Sweep: run-time, 0..1.
 constexpr int LOOKUP_W = 0;                      // FNX_LOOKUP_W: the scan walks the whole context and keeps the longest match (lookup.hpp:1-16)
 constexpr int HC_PROFILE = 1;                    // FNX_HC_PROFILE: k_hc's per-block phase stamps (khc.cu)
 constexpr int BATCH_STATS = 1;                   // FNX_BATCH_STATS: the window/capture stats block (engine_common.cu)

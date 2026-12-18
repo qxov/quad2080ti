@@ -79,6 +79,22 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 /// ggml Q4_0 blocks (18 bytes) of a matrix with rows of n_in -> the tiled nibble plane (n_out * n_in / 2 bytes) and the tiled d plane (Df2Mat::q4).
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
+/// FNX_DF2_SPLIT (the split engine's card spread): the drafter's five layers spread over the cards, one shard a card.
+/// Between shards a round passes only the activations, so the exchange is the ring's own mechanism (page-locked host
+/// memory every card reaches, the tag in a flag word's high half behind a system fence, a bounded spin): see
+/// df2_mb_publish / df2_mb_take below and src/split/src/kernels/kchain.cuh, which is the same pattern.
+/// A region is [2 parity sets][cap payload u64 words + the flag word that ends the set].
+struct Df2MbPart { const void* p = nullptr; unsigned words = 0; };   ///< one device buffer of the tile, in u64 words
+constexpr int kDf2MbMaxParts = 4;
+/// ~1 ms at 1.5 GHz, the draft chain's bound (kernels/kchain.cuh): a partner that took longer than this never launched
+/// its half of the round at all, so the take says so instead of holding the graph open.
+constexpr long long kDf2MbSpinCycles = 1500000LL;
+/// The tag is read from device memory (`tag`: this round's meta word, unique per round and never 0); the parity set is
+/// tag & 1, so a stale word of the same set never carries it.  `err` (mapped u32): bit 32 by a take whose flag never
+/// arrived; it copies what is there, so the round is wrong-but-loud rather than stuck.
+void df2_mb_publish(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, void* stream);
+void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, unsigned* err, void* stream);
+
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,

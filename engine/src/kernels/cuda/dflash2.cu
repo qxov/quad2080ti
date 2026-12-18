@@ -1660,7 +1660,89 @@ __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, con
     out[(size_t) r * out_stride + i] = (rs + bo[(size_t) r * bo_stride + i] * wsum) / (float) hc;
 }
 
+// ---- FNX_DF2_SPLIT: one shard's tile to the next card (see include/strata/kernels/dflash2.hpp) -----------------------
+// The tile is one block's grid-stride copy of the parts into (or out of) the parity set this round's tag picks; the flag
+// word ends the set.  Publish: every thread's stores, a system fence per thread, the block joins, thread 0 writes the
+// flag.  Take: thread 0 spins on the flag (bounded), the block joins, a system fence orders the reads after it.  The tag
+// is read from device memory so a captured graph needs no per-round host work, exactly like the ring's and the draft
+// chain's tags (src/split/src/kernels/kchain.cuh).
+struct MbK {
+    unsigned long long* mb;
+    const int32_t* tag;
+    Df2MbPart parts[kDf2MbMaxParts];
+    int np;
+    unsigned cap;
+    unsigned* err;
+};
+
+__device__ __forceinline__ unsigned long long* df2_mb_set(const MbK& k, unsigned tag) {
+    return k.mb + (size_t) (tag & 1u) * (size_t) (k.cap + 1u);
+}
+
+__global__ void mb_publish_kernel(MbK k) {
+    const unsigned tag = (unsigned) *k.tag;
+    unsigned long long* set = df2_mb_set(k, tag);
+    for (int p = 0; p < k.np; ++p) {
+        const unsigned long long* src = static_cast<const unsigned long long*>(k.parts[p].p);
+        for (unsigned i = threadIdx.x; i < k.parts[p].words; i += blockDim.x) set[i] = src[i];
+        set += k.parts[p].words;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) df2_mb_set(k, tag)[k.cap] = (unsigned long long) tag << 32;
+}
+
+__global__ void mb_take_kernel(MbK k) {
+    const unsigned tag = (unsigned) *k.tag;
+    unsigned long long* set = df2_mb_set(k, tag);
+    if (threadIdx.x == 0) {
+        const long long t0 = clock64();
+        for (;;) {
+            const unsigned long long w = *(const volatile unsigned long long*) (set + k.cap);
+            if ((unsigned) (w >> 32) == tag) break;
+            if (clock64() - t0 > kDf2MbSpinCycles) { if (k.err) atomicOr(k.err, 32u); break; }   // wrong-but-loud
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int p = 0; p < k.np; ++p) {
+        unsigned long long* dst = static_cast<unsigned long long*>(const_cast<void*>(k.parts[p].p));
+        for (unsigned i = threadIdx.x; i < k.parts[p].words; i += blockDim.x) dst[i] = set[i];
+        set += k.parts[p].words;
+    }
+}
+
 }  // namespace
+
+void df2_mb_publish(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, void* stream) {
+    if (np < 1 || np > kDf2MbMaxParts) throw std::invalid_argument("df2_mb_publish: the tile's parts are outside 1..4");
+    MbK k;
+    k.mb = mb;
+    k.tag = tag;
+    k.np = np;
+    k.cap = cap;
+    k.err = nullptr;
+    unsigned total = 0;
+    for (int i = 0; i < np; ++i) { k.parts[i] = parts[i]; total += parts[i].words; }
+    if (total > cap) throw std::invalid_argument("df2_mb_publish: the tile is past the mailbox");
+    mb_publish_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(k);
+    check("mb_publish");
+}
+
+void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, unsigned* err, void* stream) {
+    if (np < 1 || np > kDf2MbMaxParts) throw std::invalid_argument("df2_mb_take: the tile's parts are outside 1..4");
+    MbK k;
+    k.mb = mb;
+    k.tag = tag;
+    k.np = np;
+    k.cap = cap;
+    k.err = err;
+    unsigned total = 0;
+    for (int i = 0; i < np; ++i) { k.parts[i] = parts[i]; total += parts[i].words; }
+    if (total > cap) throw std::invalid_argument("df2_mb_take: the tile is past the mailbox");
+    mb_take_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(k);
+    check("mb_take");
+}
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
                 int rows, int64_t n_embd, int hc, void* stream) {

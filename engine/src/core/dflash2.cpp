@@ -184,8 +184,44 @@ const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) cons
     throw std::runtime_error("dflash2: tensor " + name + " is missing from the pack");
 }
 
-bool Dflash2Drafter::load(const std::string& path, int device, std::string& err) {
+// FNX_DF2_SPLIT: the five layers over four cards - card 0 runs the fc and the first two layers, one layer a card after
+// it, and the last card is also the head, the top-k and the candidate selector (its codebooks are the pack's two big
+// blocks, so they leave the first card with the rest of the selector).
+std::vector<Dflash2Drafter::Shard> Dflash2Drafter::shard_plan(int ncards, int layers) {
+    std::vector<Shard> s;
+    if (ncards < 2 || layers < ncards) return s;   // every shard needs a layer of its own
+    int l = 0;
+    for (int c = 0; c < ncards; ++c) {
+        Shard sh;
+        sh.index = c;
+        sh.l0 = l;
+        sh.l1 = c == 0 ? l + layers - (ncards - 1) : l + 1;
+        l = sh.l1;
+        sh.fc = c == 0;
+        sh.sel = c == ncards - 1;
+        s.push_back(sh);
+    }
+    return s;
+}
+
+// Which of the pack's tensors this shard holds.  A layer's own tensors, the norms it reads, and the input norm of the
+// layer just above it: that shard's last layer's finish convolution (df2_conv_rms_quant) computes the next layer's
+// input norm, and the tile it publishes is what the card above reads back.
+bool Dflash2Drafter::shard_holds(const Tensor& t) const {
+    if (!is_shard_) return true;
+    const std::string& n = t.name;
+    if (n.rfind("layers.", 0) == 0) {
+        const int l = std::atoi(n.c_str() + 7);
+        if (l >= shard_.l0 && l < shard_.l1) return true;
+        return l == shard_.l1 && shard_.l1 < L_ && t.dtype == "f32" && n.find(".input_layernorm.weight") != std::string::npos;
+    }
+    if (n == "fc.weight" || n == "hidden_norm.weight") return shard_.fc;
+    return shard_.sel;   // norm.weight and everything of the candidate selector
+}
+
+bool Dflash2Drafter::load(const std::string& path, int device, std::string& err, const Shard* shard) {
     device_ = device;
+    if (shard != nullptr) { is_shard_ = true; shard_ = *shard; }   // FNX_DF2_SPLIT: this card's part of the pack
     const OnDevice on_device(device_);
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
@@ -233,6 +269,31 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
+    if (is_shard_ && (shard_.l0 < 0 || shard_.l1 <= shard_.l0 || shard_.l1 > L_)) {
+        err = "dflash2: shard " + std::to_string(shard_.index) + " takes layers " + std::to_string(shard_.l0) + ".." + std::to_string(shard_.l1) +
+              " of " + std::to_string(L_);
+        return false;
+    }
+    // FNX_DF2_SPLIT: keep only this shard's tensors and pack them from 0 (the pack's own offsets stay in file_off for the
+    // read below).  Safe because a tiled matrix keeps its qs plane and its d plane inside its own bytes, and every user
+    // of a tensor goes through find() with the (new) offset.
+    std::vector<uint64_t> file_off;
+    if (is_shard_) {
+        std::vector<Tensor> keep;
+        uint64_t off = 0;
+        for (const Tensor& t : tensors_) {
+            if (!shard_holds(t)) continue;
+            file_off.push_back(t.off);
+            Tensor k = t;
+            k.off = off;
+            off += (t.bytes + 255ull) & ~(uint64_t) 255ull;
+            keep.push_back(k);
+        }
+        tensors_.swap(keep);
+        total = 0;
+        for (const Tensor& t : tensors_) total = std::max(total, t.off + t.bytes);
+        if (tensors_.empty()) { err = "dflash2: this shard holds no tensor of the pack"; return false; }
+    }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -241,11 +302,13 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     uint8_t* tmp = nullptr;
     if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
-    for (const Tensor& t : tensors_) {
+    for (size_t ti = 0; ti < tensors_.size(); ++ti) {
+        const Tensor& t = tensors_[ti];
+        const uint64_t tfile = is_shard_ ? file_off[ti] : t.off;   // where the pack keeps it
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+        _fseeki64(f, data_off + (long long) tfile, SEEK_SET);
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+        fseeko(f, data_off + (off_t) tfile, SEEK_SET);
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)

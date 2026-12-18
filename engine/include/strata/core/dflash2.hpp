@@ -18,6 +18,7 @@
 #include <cstdlib>
 
 #include "strata/core/session.hpp"
+#include "strata/kernels/dflash2.hpp"   // FNX_DF2_SPLIT: kernels::Df2MbPart, the shard exchange's payload parts
 
 #include <cuda_runtime.h>
 
@@ -46,8 +47,28 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
+    // ---- FNX_DF2_SPLIT (the split engine's card spread): the drafter's five layers over the cards, one shard per card.
+    // One shard of the pack and of the round.  Its blob holds its own layers' weights, the f32 norms those layers read,
+    // and the input_layernorm of the layer just above it (that shard's last layer's finish convolution writes that norm,
+    // the next shard reads it back from the boundary tile).  Everything of the candidate selector, its codebooks, the
+    // final norm and the draft head belongs to `sel`; fc.weight and hidden_norm to `fc`.
+    struct Shard {
+        int index = 0;       ///< 0 = the entry shard: it reads the taps and the block's embeddings
+        int l0 = 0, l1 = 0;  ///< the drafter layers [l0, l1) this shard holds and runs
+        bool fc = false;     ///< the context update starts here (fc.weight, hidden_norm, the taps' landing buffer)
+        bool sel = false;    ///< the draft head, the top-k and the candidate selector
+    };
+    /// The spread of `layers` layers over `ncards` cards in card order: card 0 runs the fc and the first
+    /// layers - (ncards - 1) layers, every later card one layer, and the last card is also `sel`.  Empty when a card
+    /// would get no layer.  For 5 layers over 4 cards that is fc + L0 + L1 | L2 | L3 | L4 + the selector.
+    static std::vector<Shard> shard_plan(int ncards, int layers);
+    bool sharded() const { return is_shard_; }
+    const Shard& shard() const { return shard_; }
+
     /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers (about 0.8 GB).
-    bool load(const std::string& pack_path, int device, std::string& err);
+    /// FNX_DF2_SPLIT (the split engine): `shard` gives the part of the pack this card holds (see Shard below); null, the
+    /// whole pack, is the path every other engine and every gate-off run takes.
+    bool load(const std::string& pack_path, int device, std::string& err, const Shard* shard = nullptr);
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
     /// `head_device` >= 0 and not this card's: the head sits on another card (a layer split's last stage); the draft vocabulary's rows are gathered there and
     /// copied over once, so the drafter can sit on the first stage's card.
@@ -75,6 +96,32 @@ public:
     int device() const { return device_; }
     int n_taps() const { return (int) taps_.size(); }
     int64_t ring_hi() const { return ring_hi_; }
+
+    // ---- FNX_DF2_SPLIT: the between-shard exchange.  Page-locked, mapped host memory every card reaches (the ring's and
+    // the draft chain's mechanism, kernels/kchain.cuh): a region is [2 parity sets][cap u64 payload words + the flag word
+    // that ends the set].  `in` is what a shard takes (its block tile from the card below it, its context rows from the fc
+    // card), `out` what it publishes.  The tag is that round's d_meta_[20]: unique per round and never 0, so the set is
+    // tag & 1 and a stale word never carries it.  The two tiles: the context rows as the fc card quantized them
+    // (xqc_ / xdc_) and the block boundary state (h_ / xn_ / xqp_ / xdp_).
+    struct Mailbox {
+        unsigned long long* ctx = nullptr;   ///< mb_ctx_words(rows, tap_n) payload words + the flag
+        unsigned long long* blk = nullptr;   ///< mb_blk_words(N) payload words + the flag
+        unsigned cap_ctx = 0, cap_blk = 0;   ///< payload words one set holds
+    };
+    /// The regions this shard sends through and receives from (null: no exchange; the whole-drafter path has none),
+    /// plus its own mapped error word.  Called before prepare().
+    bool set_mailbox(const Mailbox& in, const Mailbox& out, std::string& err);
+    using MbPart = kernels::Df2MbPart;
+    /// Payload words of the two tiles, so the Bridge can size the regions: the context rows (n rows of `tap_n` values:
+    /// the int8 codes and the block scales) and one block boundary tile (h_, xn_, xqp_, xdp_ for kRows rows).
+    static unsigned mb_ctx_words(int rows, int tap_n) { return (unsigned) rows * ((unsigned) tap_n + (unsigned) tap_n / 32u * 4u) / 8u; }
+    static unsigned mb_blk_words(int n_embd) {
+        const unsigned r = (unsigned) kRows * (unsigned) n_embd;
+        return (r * 4u / 8u) * 2u + r / 8u + r / 32u * 4u / 8u;   // h_, xn_, xqp_, xdp_
+    }
+    /// A take whose partner never published (bounded spin, wrong-but-loud): true once, and the count goes up.
+    bool mb_take_failed();
+    uint64_t mb_timeouts() const { return mb_timeouts_; }
 
     /// DEFERRED CONTEXT (batch slots): a round with no spare window rows needs no draft, so a slot's drafter skips its forward work for that round.  The committed
     /// rows' taps wait in a pinned host buffer instead (last 2048 positions of one contiguous run, 51 KB a row, allocated at the first deferral); catch_up replays
@@ -140,6 +187,8 @@ public:
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
+    /// FNX_DF2_SPLIT: on a shard that runs neither the head nor the selector, `drafts` / `probs` are null and this only
+    /// waits for that card's part of the round.
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
@@ -187,6 +236,23 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
+    // FNX_DF2_SPLIT: this drafter is one card's shard (is_shard_), running layers shard_.l0 .. shard_.l1 - 1.  With the
+    // gate off the shard stays the whole drafter: l0 = 0, l1 = L_, no mailbox, and every path below reads that.
+    bool is_shard_ = false;
+    Shard shard_;
+    Mailbox mb_in_, mb_out_;
+    unsigned* h_err_ = nullptr;     ///< mapped: bit 32 = a take whose partner's words never came (bounded spin)
+    unsigned* d_err_ = nullptr;     ///< ... and its device alias
+    uint64_t mb_timeouts_ = 0;
+    uint32_t mb_tag_ = 0;           ///< the exchange tag issued so far; one per round / context chunk, a lane's shards level
+    uint32_t next_mb_tag() { return mb_tag_ += 1; }
+    bool mb_has_in() const { return mb_in_.ctx != nullptr || mb_in_.blk != nullptr; }
+    bool mb_has_out() const { return mb_out_.ctx != nullptr || mb_out_.blk != nullptr; }
+    /// The pack tensors this shard holds (see Shard)
+    bool shard_holds(const Tensor& t) const;
+    /// One exchange through `ctx`/`blk`: the parts, in order, into or out of the parity set this round's tag picks
+    void mb_send(bool ctx, const MbPart* parts, int np, cudaStream_t cs) const;
+    void mb_recv(bool ctx, const MbPart* parts, int np, cudaStream_t cs) const;
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;

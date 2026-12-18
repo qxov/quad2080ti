@@ -1269,8 +1269,15 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
         }
     };
     std::string err;
-    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+    std::vector<int> devs;   // FNX_DF2_SPLIT: the shard order (entry first, the selector card last); only [0] is used with the gate off
+    for (int c = 0; c < fnx::NCARD; ++c) devs.push_back(m.cards[c].dev);
+    if (!br.load(a.draft_model, devs, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
+    if (br.sharded()) {
+        std::fprintf(stderr, "sfnx: DFlash2 sharded over %d cards:", br.cards());
+        for (int c = 0; c < br.cards(); ++c) std::fprintf(stderr, " card %d %.0f MiB", br.card_of(c), (double) br.vram_on(br.card_of(c)) / 1048576.0);
+        std::fprintf(stderr, ", %zu draft tokens, %d drafter(s) a shard, %.0f MiB of VRAM in all\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+    } else
+        std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No

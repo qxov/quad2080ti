@@ -1992,6 +1992,7 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     if (!df2_) throw std::runtime_error("df2_draft: no DFlash2 attached");
     const auto t0 = std::chrono::steady_clock::now();
     df2::Bridge& B = *df2_;
+    const int nc = B.sharded() ? B.cards() : 1;   // FNX_DF2_SPLIT: the round divided between the shard cards; gate off: 1, the old single-card path
     ck(cudaSetDevice(cb_[0]->dev), "set");
     constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
     std::string err;
@@ -2003,24 +2004,51 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         int n = r.used;
         long p0 = r.pos0;
         if (n > df2::kRows) {   // a lookup window kept more rows than a round takes: the first ones only update the ring
-            if (!B.context(r.lane, src, n - df2::kRows, p0, err)) throw std::runtime_error("dflash2: " + err);
+            if (!B.context(r.lane, src, n - df2::kRows, p0, err)) throw std::runtime_error("dflash2: " + err);   // FNX_DF2_SPLIT: the Bridge runs the chunk loop on every shard of the lane
             src += (size_t) (n - df2::kRows) * rowf;
             p0 += n - df2::kRows;
             n = df2::kRows;
         }
         Df2Lane& L = df2_lane_[(size_t) r.lane];
-        if (!L.g1) { ck(cudaEventCreate(&L.g0), "df2 span ev0"); ck(cudaEventCreate(&L.g1), "df2 span ev1"); }   // created once per lane, on the card the drafter sits on
-        ck(cudaEventRecord(L.g0, (cudaStream_t) B.stream(r.lane)), "df2 span rec0");   // after anything the catch-up enqueued: the span covers this round's stream work only
-        ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
-        if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
-        ck(cudaEventRecord(L.g1, (cudaStream_t) B.stream(r.lane)), "df2 span rec1");
+        if (nc == 1) {
+            if (!L.g1) { ck(cudaEventCreate(&L.g0), "df2 span ev0"); ck(cudaEventCreate(&L.g1), "df2 span ev1"); }   // created once per lane, on the card the drafter sits on
+            ck(cudaEventRecord(L.g0, (cudaStream_t) B.stream(r.lane)), "df2 span rec0");   // after anything the catch-up enqueued: the span covers this round's stream work only
+            ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
+            if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);
+            ck(cudaEventRecord(L.g1, (cudaStream_t) B.stream(r.lane)), "df2 span rec1");
+        } else {
+            // FNX_DF2_SPLIT: the taps' copy is per shard: card c's window copy lands on that shard's own anchor - the landing
+            // on the fc card, the card-local staging above it.  What the cards above actually read for the round comes through
+            // the mailbox (the entry card quantizes the taps once); the copy keeps each shard's capture anchor current and
+            // gives the exchange shapes being benched a card-local feed.  The span stamps go per shard too.
+            for (int c = 0; c < nc; ++c) {
+                ck(cudaSetDevice(B.card_of(c)), "df2 span dev");
+                if (!L.sg1[c]) { ck(cudaEventCreate(&L.sg0[c]), "df2 span ev0"); ck(cudaEventCreate(&L.sg1[c]), "df2 span ev1"); }   // created on the shard's own card
+                ck(cudaEventRecord(L.sg0[c], (cudaStream_t) B.stream(r.lane, c)), "df2 span rec0");
+                ck(cudaMemcpyAsync(B.anchor(r.lane, c), df2_tapw_[c] + (size_t) r.row0 * rowf, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane, c)), "df2 taps");
+            }
+            if (!B.launch(r.lane, n, p0, r.anchor, err)) throw std::runtime_error("dflash2: " + err);   // every shard's sub-graph queues behind its own copy
+            for (int c = 0; c < nc; ++c) {
+                ck(cudaSetDevice(B.card_of(c)), "df2 span dev");
+                ck(cudaEventRecord(L.sg1[c], (cudaStream_t) B.stream(r.lane, c)), "df2 span rec1");
+            }
+        }
     }
     const auto t_enq = std::chrono::steady_clock::now();   // the issuing is done: what follows only waits (draft_finish's cudaStreamSynchronize per lane) and reads the picks back
     double gpu = 0.0;
     for (Df2Req& r : reqs) {
-        if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
+        if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);   // FNX_DF2_SPLIT: waits every shard of the lane; the picks come from the selector shard
+        Df2Lane& L = df2_lane_[(size_t) r.lane];
         float gms = 0.0f;   // finish left the lane's stream empty, so both stamps are complete: the taps' copy + the graph
-        if (cudaEventElapsedTime(&gms, df2_lane_[(size_t) r.lane].g0, df2_lane_[(size_t) r.lane].g1) == cudaSuccess) gpu += (double) gms;
+        if (nc == 1) {
+            if (cudaEventElapsedTime(&gms, L.g0, L.g1) == cudaSuccess) gpu += (double) gms;
+        } else {
+            for (int c = 0; c < nc; ++c) {   // FNX_DF2_SPLIT: the lane's round spans its shards: the slowest one's span is the wall (same seam numbers as before, no new fields)
+                float m = 0.0f;
+                if (cudaEventElapsedTime(&m, L.sg0[c], L.sg1[c]) == cudaSuccess && m > gms) gms = m;
+            }
+            gpu += (double) gms;
+        }
     }
     const auto t_done = std::chrono::steady_clock::now();
     last_df2_ms = std::chrono::duration<double, std::milli>(t_done - t0).count();

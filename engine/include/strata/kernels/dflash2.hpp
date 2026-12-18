@@ -80,20 +80,38 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// FNX_DF2_SPLIT (the split engine's card spread): the drafter's five layers spread over the cards, one shard a card.
-/// Between shards a round passes only the activations, so the exchange is the ring's own mechanism (page-locked host
-/// memory every card reaches, the tag in a flag word's high half behind a system fence, a bounded spin): see
-/// df2_mb_publish / df2_mb_take below and src/split/src/kernels/kchain.cuh, which is the same pattern.
-/// A region is [2 parity sets][cap payload u64 words + the flag word that ends the set].
+/// Between shards a round passes only the activations, so the exchange is the ring's own mechanism (the tag in a flag
+/// word's high half behind a system fence, a bounded spin): see df2_mb_publish / df2_mb_take below and
+/// src/split/src/kernels/kchain.cuh, which is the same pattern.
+/// A region is [2 parity sets][cap payload u64 words + the flag word that ends the set], and it lives in the memory
+/// its writer reaches: the reading card's own device memory when the directed peer edge is up (ring.in's shape,
+/// engine.cu:384-387, with the writer's pointer resolved like ring.next_in at engine.cu:609), the lane's page-locked
+/// block where that edge is missing - the per-edge fall-back engine.cu:233-241 uses for the prompt ring.
 struct Df2MbPart { const void* p = nullptr; unsigned words = 0; };   ///< one device buffer of the tile, in u64 words
 constexpr int kDf2MbMaxParts = 4;
-/// ~1 ms at 1.5 GHz, the draft chain's bound (kernels/kchain.cuh): a partner that took longer than this never launched
-/// its half of the round at all, so the take says so instead of holding the graph open.
-constexpr long long kDf2MbSpinCycles = 1500000LL;
+/// A take's spin bound, as a function of the tile.  The flat chain bound (1'500'000 cycles ~ 1 ms at 1.5 GHz,
+/// kchain.cuh:26) is kept as the floor: xch_bench (2026-12-18) saw no timeouts with it at the 8- and 16-row tiles but
+/// 100/100 at the 64-row one, whose round ran 3.2 ms while the cards were busy.  Above the floor goes the tile's own
+/// wire allowance, 30 cycles a payload word - 20 ns at 1.5 GHz, 4-8x the device-memory ring's measured 2.6-5.1 ns a
+/// word at T = 8..512 - doubled to 60 for a hop that fell back to page-locked memory (that micro's own ratio: the
+/// host ring's 171.7 us against the device ring's 103.5 at the DF2 tile, 876 against 450 at 64 rows).  So the
+/// 23'360-word block tile waits at most 2.2e6 cycles (~1.5 ms) and a 64-row tile's 163'840 words at most 6.4e6
+/// (~4.3 ms, above that 3.2 ms), still 600x under the ring's own 4e9 (kring.cu:99): a partner that never launched its
+/// half of the round is named in milliseconds instead of hanging the graph.
+constexpr long long kDf2MbSpinFloor = 1500000LL;
+constexpr long long kDf2MbSpinCyclesPerWord = 30LL;         ///< a hop into the reader's own device memory
+constexpr long long kDf2MbSpinCyclesPerWordHost = 60LL;     ///< ... and one through page-locked memory
+inline long long df2_mb_spin_cycles(unsigned cap, bool dev) {
+    return kDf2MbSpinFloor + (dev ? kDf2MbSpinCyclesPerWord : kDf2MbSpinCyclesPerWordHost) * (long long) cap;
+}
 /// The tag is read from device memory (`tag`: this round's meta word, unique per round and never 0); the parity set is
 /// tag & 1, so a stale word of the same set never carries it.  `err` (mapped u32): bit 32 by a take whose flag never
-/// arrived; it copies what is there, so the round is wrong-but-loud rather than stuck.
+/// arrived; it copies what is there, so the round is wrong-but-loud rather than stuck.  `mb` is the inbox this shard
+/// reads (its own card's device memory, or page-locked) and for a publish the inbox its writer owns; `spin` is this
+/// tile's bound (df2_mb_spin_cycles), the only wait there is.
 void df2_mb_publish(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, void* stream);
-void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, unsigned* err, void* stream);
+void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, unsigned* err,
+                 long long spin, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).

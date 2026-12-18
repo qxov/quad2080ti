@@ -1580,6 +1580,24 @@ void Engine::df2_attach(df2::Bridge& br) {
         df2_tapw_[c] = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
     }
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
+    // FNX_DF2_SPLIT: the shard exchange's transport, one line (device mailboxes on the ring legs, the page-locked path
+    // only for a hop whose directed edge is missing - the substrate engine.cu:384-387/609 gives the HC and attention
+    // rings). Held against this Engine's own probe table the way the ring links are (engine.cu:233-234): an inbox the
+    // Bridge put in a card's device memory that the probe did not enable would fault in the first round, so a
+    // disagreement ends the start, named, instead.
+    if (br.sharded()) {
+        if (!peer_edge_.empty())
+            for (int s = 1; s < NCARD; ++s) {
+                const bool dc = br.mb_hop_dev(s, true), db = br.mb_hop_dev(s, false);
+                const bool ec = peer_edge_[(size_t) s] != 0, eb = peer_edge_[(size_t) (s - 1) * NCARD + s] != 0;
+                if (dc != ec || db != eb)
+                    throw std::runtime_error("df2_attach: CONFIG DRIFT: the shard exchange chose " + std::to_string(dc ? 1 : 0) + "/" +
+                                             std::to_string(db ? 1 : 0) + " (device/host) for hops 0>" + std::to_string(s) + " and " +
+                                             std::to_string(s - 1) + ">" + std::to_string(s) + ", but this build's P2P probe found " +
+                                             std::to_string(ec ? 1 : 0) + "/" + std::to_string(eb ? 1 : 0));
+            }
+        std::fprintf(stderr, "fnx: DF2 shard exchange: %s%c", br.mb_hops().c_str(), 10);
+    }
     df2_ = &br;
 }
 #else

@@ -97,20 +97,28 @@ public:
     int n_taps() const { return (int) taps_.size(); }
     int64_t ring_hi() const { return ring_hi_; }
 
-    // ---- FNX_DF2_SPLIT: the between-shard exchange.  Page-locked, mapped host memory every card reaches (the ring's and
-    // the draft chain's mechanism, kernels/kchain.cuh): a region is [2 parity sets][cap u64 payload words + the flag word
-    // that ends the set].  `in` is what a shard takes (its block tile from the card below it, its context rows from the fc
-    // card), `out` what it publishes.  The tag is that round's d_meta_[20]: unique per round and never 0, so the set is
-    // tag & 1 and a stale word never carries it.  The two tiles: the context rows as the fc card quantized them
-    // (xqc_ / xdc_) and the block boundary state (h_ / xn_ / xqp_ / xdp_).
+    // ---- FNX_DF2_SPLIT: the between-shard exchange.  A region is [2 parity sets][cap u64 payload words + the flag word
+    // that ends the set], and it sits in the memory its writer reaches: the reading shard's own device memory when the
+    // directed peer edge from its writer is up - the ring's own device mailboxes (engine.cu:384-387 allocates ring.in
+    // that way, engine.cu:609 resolves the writer's pointer to it, and the 4-card micro measured that path at 103.5 us
+    // against the page-locked ring's 171.7 at this tile) - and the lane's page-locked, mapped block where it is not
+    // (the per-edge fall-back of engine.cu:233-241).  The tag, the fence and the bounded spin are the same either way
+    // (kernels/kchain.cuh).  `in` is what a shard takes (its block tile from the card below it, its context rows from
+    // the fc card), the `outs` entries where it publishes: the entry shard's context rows land on every shard above it,
+    // a shard's block tile on the one card above.  The tag is that round's d_meta_[20]: unique per round and never 0,
+    // so the set is tag & 1 and a stale word never carries it.  The two tiles: the context rows as the fc card
+    // quantized them (xqc_ / xdc_) and the block boundary state (h_ / xn_ / xqp_ / xdp_).
     struct Mailbox {
         unsigned long long* ctx = nullptr;   ///< mb_ctx_words(rows, tap_n) payload words + the flag
         unsigned long long* blk = nullptr;   ///< mb_blk_words(N) payload words + the flag
         unsigned cap_ctx = 0, cap_blk = 0;   ///< payload words one set holds
+        bool dev_ctx = false, dev_blk = false;   ///< the region is device memory (a peer edge), not page-locked
     };
+    static constexpr int kMbMaxOut = 8;   ///< the most inboxes one tile fans out to (one shard a card)
     /// The regions this shard sends through and receives from (null: no exchange; the whole-drafter path has none),
-    /// plus its own mapped error word.  Called before prepare().
-    bool set_mailbox(const Mailbox& in, const Mailbox& out, std::string& err);
+    /// plus its own mapped error word.  Called before prepare().  Entries of `outs` with neither region are dropped;
+    /// a region named by several entries (the page-locked block several readers share) is published to once.
+    bool set_mailbox(const Mailbox& in, std::vector<Mailbox> outs, std::string& err);
     using MbPart = kernels::Df2MbPart;
     /// Payload words of the two tiles, so the Bridge can size the regions: the context rows (n rows of `tap_n` values:
     /// the int8 codes and the block scales) and one block boundary tile (h_, xn_, xqp_, xdp_ for kRows rows).
@@ -240,14 +248,15 @@ private:
     // gate off the shard stays the whole drafter: l0 = 0, l1 = L_, no mailbox, and every path below reads that.
     bool is_shard_ = false;
     Shard shard_;
-    Mailbox mb_in_, mb_out_;
+    Mailbox mb_in_;                 ///< this shard's own inboxes: the rows above it take from
+    std::vector<Mailbox> mb_out_;   ///< FNX_DF2_SPLIT: where its tiles land, one entry a shard above it
     unsigned* h_err_ = nullptr;     ///< mapped: bit 32 = a take whose partner's words never came (bounded spin)
     unsigned* d_err_ = nullptr;     ///< ... and its device alias
     uint64_t mb_timeouts_ = 0;
     uint32_t mb_tag_ = 0;           ///< the exchange tag issued so far; one per round / context chunk, a lane's shards level
     uint32_t next_mb_tag() { return mb_tag_ += 1; }
     bool mb_has_in() const { return mb_in_.ctx != nullptr || mb_in_.blk != nullptr; }
-    bool mb_has_out() const { return mb_out_.ctx != nullptr || mb_out_.blk != nullptr; }
+    bool mb_has_out() const { return !mb_out_.empty(); }
     /// The pack tensors this shard holds (see Shard)
     bool shard_holds(const Tensor& t) const;
     /// One exchange through `ctx`/`blk`: the parts, in order, into or out of the parity set this round's tag picks

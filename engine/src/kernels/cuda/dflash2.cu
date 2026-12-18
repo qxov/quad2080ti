@@ -1665,7 +1665,11 @@ __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, con
 // word ends the set.  Publish: every thread's stores, a system fence per thread, the block joins, thread 0 writes the
 // flag.  Take: thread 0 spins on the flag (bounded), the block joins, a system fence orders the reads after it.  The tag
 // is read from device memory so a captured graph needs no per-round host work, exactly like the ring's and the draft
-// chain's tags (src/split/src/kernels/kchain.cuh).
+// chain's tags (src/split/src/kernels/kchain.cuh).  The inbox is either memory: page-locked, or the reading card's own
+// device memory that the writer reaches over an enabled peer edge - which is what the ring's device mailboxes are
+// (engine.cu:384-387, 609), and the fence's job is the same: order this card's payload stores before the flag store,
+// both seen system-wide.  A publish stores into the next shard's inbox - the peer's memory, posted across the enabled
+// edge, exactly as k_ring stores into ring.next_in - and a take only ever polls and copies its own card's memory.
 struct MbK {
     unsigned long long* mb;
     const int32_t* tag;
@@ -1673,6 +1677,7 @@ struct MbK {
     int np;
     unsigned cap;
     unsigned* err;
+    long long spin;     // this tile's bound (df2_mb_spin_cycles), so a bigger tile is not called a lost partner
 };
 
 __device__ __forceinline__ unsigned long long* df2_mb_set(const MbK& k, unsigned tag) {
@@ -1700,7 +1705,7 @@ __global__ void mb_take_kernel(MbK k) {
         for (;;) {
             const unsigned long long w = *(const volatile unsigned long long*) (set + k.cap);
             if ((unsigned) (w >> 32) == tag) break;
-            if (clock64() - t0 > kDf2MbSpinCycles) { if (k.err) atomicOr(k.err, 32u); break; }   // wrong-but-loud
+            if (clock64() - t0 > k.spin) { if (k.err) atomicOr(k.err, 32u); break; }   // wrong-but-loud
         }
     }
     __syncthreads();
@@ -1729,7 +1734,8 @@ void df2_mb_publish(unsigned long long* mb, const int32_t* tag, const Df2MbPart*
     check("mb_publish");
 }
 
-void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, unsigned* err, void* stream) {
+void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* parts, int np, unsigned cap, unsigned* err,
+                 long long spin, void* stream) {
     if (np < 1 || np > kDf2MbMaxParts) throw std::invalid_argument("df2_mb_take: the tile's parts are outside 1..4");
     MbK k;
     k.mb = mb;
@@ -1737,6 +1743,7 @@ void df2_mb_take(unsigned long long* mb, const int32_t* tag, const Df2MbPart* pa
     k.np = np;
     k.cap = cap;
     k.err = err;
+    k.spin = spin > 0 ? spin : kDf2MbSpinFloor;
     unsigned total = 0;
     for (int i = 0; i < np; ++i) { k.parts[i] = parts[i]; total += parts[i].words; }
     if (total > cap) throw std::invalid_argument("df2_mb_take: the tile is past the mailbox");

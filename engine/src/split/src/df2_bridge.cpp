@@ -33,7 +33,11 @@ struct Bridge::Impl {
     uint8_t* head = nullptr;                // the draft head's rows: on the selector shard's card (devices[0] with the gate off)
     int head_device = -1;
     std::vector<std::vector<float*>> anch;  // FNX_DF2_SPLIT: [shard][lane], shards above the entry: card-local taps staging [kRows][kTaps*N], the graphs' taps anchor
-    std::vector<unsigned long long*> mb;    // FNX_DF2_SPLIT: per lane, the one page-locked mapped block holding its exchange regions
+    std::vector<unsigned long long*> mb;    // FNX_DF2_SPLIT: per lane, its page-locked mapped fall-back regions (a hop with no peer edge)
+    std::vector<std::pair<int, unsigned long long*>> dev_mb;   // FNX_DF2_SPLIT: the device inboxes (their card, the region), to free there
+    std::vector<char> pedge;                // FNX_DF2_SPLIT: the engine's P2P table, card-major (see load())
+    std::vector<char> hop_ctx, hop_blk;     // FNX_DF2_SPLIT: per shard, 1 = its inbox for that tile sits in its own device memory
+    std::string hops;                       // FNX_DF2_SPLIT: the same answer as one line, printed by Engine::df2_attach
     std::vector<uint64_t> per_card;         // bytes this Impl holds on each shard card (the drafter instances' VRAM is counted from the drafters)
     std::vector<int> taps;
     Dflash2Drafter& at(int shard, int lane) { return *d[(size_t) shard * (size_t) nlanes + (size_t) lane]; }
@@ -60,15 +64,18 @@ Bridge::~Bridge() {
         if (c < I.anch.size()) for (float* a : I.anch[c]) if (a) cudaFree(a);
     }
     for (unsigned long long* m : I.mb) if (m) cudaFreeHost(m);
+    for (const std::pair<int, unsigned long long*>& r : I.dev_mb)   // FNX_DF2_SPLIT: the shard inboxes, on their own cards
+        if (r.second && cudaSetDevice(r.first) == cudaSuccess) cudaFree(r.second);
 }
 
 bool Bridge::load(const std::string& pack, const std::vector<int>& devices, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
-                  int head_type, std::function<void(int, float*)> embed, std::string& err) {
+                  int head_type, std::function<void(int, float*)> embed, std::string& err, const std::vector<char>& peer_edge) {
     Impl& I = *p_;
     if (devices.empty() || lanes < 1) { err = "dflash2: no card or no lane to put the drafter on"; return false; }
     I.device = devices[0];
     I.nlanes = lanes;
     I.embed = std::move(embed);
+    I.pedge = peer_edge;   // FNX_DF2_SPLIT: the engine's own P2P table (empty: the exchange stays on page-locked memory)
     // the ring log (host copies of the activation rows for a rebuild) is the main engine's way of resuming a conversation; the split starts a lane's ring over instead
 #ifdef _WIN32
     if (!std::getenv("STRATA_DF2_RING_LOG")) _putenv_s("STRATA_DF2_RING_LOG", "0");
@@ -148,35 +155,88 @@ bool Bridge::load(const std::string& pack, const std::vector<int>& devices, int 
             if (!I.at(c, i).clone_bind(*parent[(size_t) c], err)) return false;
     for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
     I.taps = parent[0]->tap_layers();
-    // FNX_DF2_SPLIT: the mailbox. One page-locked, mapped block a lane (every card reaches it): the context rows region the entry card
-    // publishes and every shard above it takes (one writer, readers never disturb each other), and one region per step of the block
-    // boundary chain c -> c+1. A region is [2 parity sets][cap payload u64 words + the flag word]; the tag is the round's d_meta_[20].
+    // FNX_DF2_SPLIT: the mailbox, on the substrate the engine's own ring runs on. One inbox a shard a tile: the context rows
+    // region the entry card publishes and every shard above it takes (one writer, readers never disturb each other), and one
+    // region per step of the block boundary chain c -> c+1. A region is [2 parity sets][cap payload u64 words + the flag word];
+    // the tag is the round's d_meta_[20]. Each one sits in the memory its writer reaches: the reading shard's own device memory
+    // where the directed peer edge is up (ring.in's shape at engine.cu:384-387, with the writer holding the reader's pointer the
+    // way engine.cu:609 holds ring.next_in - unified addressing makes a device pointer the same value on both cards, so nothing
+    // here maps anything), or a page-locked mapped region for a hop whose edge is missing (the per-edge fall-back of
+    // engine.cu:233-241). xch_bench measured the two on this stand: the same 3-hop ring with device mailboxes is 103.5 us a
+    // round against the page-locked one's 171.7 at the DF2 tile, 145.6 against 269.4 at a window's, and its S4 line ran a mixed
+    // path, a third of the pairs over the pinned fall-back. Peer access itself comes later, from the Engine's own probe
+    // (engine.cu:142-160); under unified addressing every cudaMalloc of a peer becomes reachable the moment that is enabled, and
+    // no shard runs a round before df2_attach.
     if (I.sharded) {
         const unsigned cap_ctx = Dflash2Drafter::mb_ctx_words(kRows, kTaps * N);
         const unsigned cap_blk = Dflash2Drafter::mb_blk_words(N);
-        const size_t words = 2 * (size_t) (cap_ctx + 1) + (size_t) (nc - 1) * 2 * (size_t) (cap_blk + 1);
+        const auto edge = [&](int from, int to) {
+            return I.pedge.size() == (size_t) nc * (size_t) nc && I.pedge[(size_t) from * (size_t) nc + to] != 0;
+        };
+        I.hop_ctx.assign((size_t) nc, 0);
+        I.hop_blk.assign((size_t) nc, 0);
+        for (int s = 1; s < nc; ++s) {   // directed: the exchange only ever stores downstream, one card at a time
+            I.hop_ctx[s] = (char) (edge(0, s) ? 1 : 0);
+            I.hop_blk[s] = (char) (edge(s - 1, s) ? 1 : 0);
+        }
+        for (int kind = 0; kind < 2; ++kind) {   // the line Engine::df2_attach prints, one hop per shard above the entry
+            const std::vector<char>& hop = kind ? I.hop_blk : I.hop_ctx;
+            std::string line;
+            for (int s = 1; s < nc; ++s)
+                line += (line.empty() ? "" : ", ") + std::to_string(kind ? s - 1 : 0) + ">" + std::to_string(s) +
+                        (hop[s] ? std::string(" device P2P") : std::string(" host mailbox (no peer edge)"));
+            I.hops += (I.hops.empty() ? std::string() : std::string("; ")) + (kind ? std::string("block tile ") : std::string("context rows ")) + line;
+        }
         for (int i = 0; i < lanes; ++i) {
-            void* h = nullptr;
-            if (cudaHostAlloc(&h, words * 8, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-                err = "dflash2: the shard mailbox does not fit in pinned memory";
-                return false;
-            }
-            unsigned long long* base = (unsigned long long*) h;
-            std::memset(base, 0, words * 8);
-            I.mb.push_back(base);
-            unsigned long long* ctx = base;
-            unsigned long long* blk = base + 2 * (size_t) (cap_ctx + 1);
-            for (int c = 0; c < nc; ++c) {
-                Dflash2Drafter::Mailbox in{}, out{};
-                in.cap_ctx = out.cap_ctx = cap_ctx;
-                in.cap_blk = out.cap_blk = cap_blk;
-                if (c > 0) {
-                    in.ctx = ctx;                                              // the entry card's quantized context rows
-                    in.blk = blk + (size_t) (c - 1) * 2 * (size_t) (cap_blk + 1);   // the card below's boundary tile
+            auto inbox = [&](int s, bool dev, size_t words, const char* what, unsigned long long** outp) -> bool {
+                *outp = nullptr;
+                if (cudaSetDevice(I.devices[(size_t) s]) != cudaSuccess) { err = std::string("dflash2: cannot select the card of shard ") + std::to_string(s); return false; }
+                if (dev) {
+                    unsigned long long* p = nullptr;
+                    if (cudaMalloc((void**) &p, words * 8) != cudaSuccess) { err = std::string("dflash2: ") + what + " does not fit on its card"; return false; }
+                    I.dev_mb.emplace_back(I.devices[(size_t) s], p);   // recorded first: freed there whatever happens next
+                    I.per_card[(size_t) s] += words * 8;
+                    if (cudaMemset(p, 0, words * 8) != cudaSuccess) { err = std::string("dflash2: ") + what + " does not clear"; return false; }
+                    *outp = p;
+                } else {
+                    void* h = nullptr;
+                    if (cudaHostAlloc(&h, words * 8, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        err = std::string("dflash2: ") + what + " does not fit in pinned memory";
+                        return false;
+                    }
+                    unsigned long long* p = (unsigned long long*) h;
+                    I.mb.push_back(p);
+                    std::memset(p, 0, words * 8);
+                    *outp = p;
                 }
-                if (c == 0) out.ctx = ctx;                                    // quantized once here, taken by every card above
-                if (c + 1 < nc) out.blk = blk + (size_t) c * 2 * (size_t) (cap_blk + 1);
-                if (!I.at(c, i).set_mailbox(in, out, err)) return false;      // (its own mapped error word comes with it)
+                return true;
+            };
+            std::vector<unsigned long long*> in_ctx((size_t) nc, nullptr), in_blk((size_t) nc, nullptr);
+            const size_t wc = 2 * (size_t) (cap_ctx + 1), wb = 2 * (size_t) (cap_blk + 1);
+            for (int s = 1; s < nc; ++s) {
+                if (!inbox(s, I.hop_ctx[s] != 0, wc, "a shard's context inbox", &in_ctx[s])) return false;
+                if (!inbox(s, I.hop_blk[s] != 0, wb, "a shard's block inbox", &in_blk[s])) return false;
+            }
+            for (int c = 0; c < nc; ++c) {
+                Dflash2Drafter::Mailbox in{};
+                in.cap_ctx = cap_ctx;
+                in.cap_blk = cap_blk;
+                if (c > 0) {
+                    in.ctx = in_ctx[c];   in.dev_ctx = I.hop_ctx[c] != 0;   // the entry card's quantized context rows
+                    in.blk = in_blk[c];   in.dev_blk = I.hop_blk[c] != 0;   // the card below's boundary tile
+                }
+                // and where this shard's tiles land: its context rows on every shard above it (the entry card only), its block
+                // tile on the one card above - each in that shard's own inbox, reached over the edge or through pinned memory.
+                std::vector<Dflash2Drafter::Mailbox> outs;
+                for (int s = c + 1; s < nc; ++s) {
+                    Dflash2Drafter::Mailbox o{};
+                    o.cap_ctx = cap_ctx;
+                    o.cap_blk = cap_blk;
+                    if (c == 0) { o.ctx = in_ctx[s]; o.dev_ctx = I.hop_ctx[s] != 0; }
+                    if (s == c + 1) { o.blk = in_blk[s]; o.dev_blk = I.hop_blk[s] != 0; }
+                    outs.push_back(o);
+                }
+                if (!I.at(c, i).set_mailbox(in, std::move(outs), err)) return false;   // (its own mapped error word comes with it)
             }
         }
     }
@@ -206,6 +266,14 @@ uint64_t Bridge::vram_on(int card) const {
         }
     return 0;
 }
+
+// FNX_DF2_SPLIT: which transport a shard hop took (see df2_bridge.hpp): hop_ctx is 0 -> shard, hop_blk shard-1 -> shard.
+bool Bridge::mb_hop_dev(int shard, bool ctx_rows) const {
+    const std::vector<char>& hop = ctx_rows ? p_->hop_ctx : p_->hop_blk;
+    return shard >= 0 && shard < (int) hop.size() && hop[(size_t) shard] != 0;
+}
+
+const std::string& Bridge::mb_hops() const { return p_->hops; }
 
 void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream) {
     strata::kernels::df2_tap_gr(R, 4 * kNEmbd, bo, kNEmbd, inj, 4, out + (size_t) slot * kNEmbd, out_stride, rows, kNEmbd, 4, stream);

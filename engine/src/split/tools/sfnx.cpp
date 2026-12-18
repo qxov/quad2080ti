@@ -1271,7 +1271,26 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::string err;
     std::vector<int> devs;   // FNX_DF2_SPLIT: the shard order (entry first, the selector card last); only [0] is used with the gate off
     for (int c = 0; c < fnx::NCARD; ++c) devs.push_back(m.cards[c].dev);
-    if (!br.load(a.draft_model, devs, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
+    // FNX_DF2_SPLIT: the directed edges the shard exchange may store into, so a hop's inbox can sit in the reading card's own
+    // device memory. The engine's own two sources, not a third: the stand's table (src/static_params.hpp IRON_P2P, which the
+    // engine's probe is held to at engine.cu:166-173) and that probe's own query (cudaDeviceCanAccessPeer, engine.cu:147-151).
+    // An edge that says yes here and then cannot be enabled ends the start at that probe, never as a fault inside a drafter
+    // round. Gate off: no table, no query, exactly the path every run took before.
+    std::vector<char> edge;
+    if (fnx::df2::split_gate() && fnx::NCARD > 1 && fnx::stat::PEER != 0 && fnx::stat::IRON_P2P_RING) {
+        edge.assign((size_t) fnx::NCARD * fnx::NCARD, 0);
+        for (int i = 0; i < fnx::NCARD; ++i) {
+            if (cudaSetDevice(devs[i]) != cudaSuccess) continue;   // engine.cu:146: the query is made from the source card
+            for (int j = 0; j < fnx::NCARD; ++j) {
+                if (i == j) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, devs[i], devs[j]) != cudaSuccess) can = 0;
+                if (can && fnx::NCARD == 4 && !fnx::stat::IRON_P2P[i][j]) can = 0;
+                edge[(size_t) i * fnx::NCARD + j] = (char) (can ? 1 : 0);
+            }
+        }
+    }
+    if (!br.load(a.draft_model, devs, a.batch, vocab, rows.data(), rb, 8, embed, err, edge)) throw std::runtime_error(err);
     if (br.sharded()) {
         std::fprintf(stderr, "sfnx: DFlash2 sharded over %d cards:", br.cards());
         for (int c = 0; c < br.cards(); ++c) std::fprintf(stderr, " card %d %.0f MiB", br.card_of(c), (double) br.vram_on(br.card_of(c)) / 1048576.0);

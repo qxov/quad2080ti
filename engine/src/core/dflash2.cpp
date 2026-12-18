@@ -430,11 +430,14 @@ bool Dflash2Drafter::alloc(std::string& err) {
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
-// FNX_DF2_SPLIT: the shard exchange.  The regions live in the Bridge's page-locked block (mapped, so every card reaches
-// them); this drafter keeps its own error word, mapped too, so a round can ask after the sync without another copy.
-bool Dflash2Drafter::set_mailbox(const Mailbox& in, const Mailbox& out, std::string& err) {
+// FNX_DF2_SPLIT: the shard exchange.  The Bridge hands over the regions - the reader's own device memory where the
+// writer's directed peer edge is up, page-locked mapped memory where it is not - and this drafter keeps its own error
+// word, mapped too, so a round can ask after the sync without another copy.
+bool Dflash2Drafter::set_mailbox(const Mailbox& in, std::vector<Mailbox> outs, std::string& err) {
     mb_in_ = in;
-    mb_out_ = out;
+    mb_out_.clear();
+    for (const Mailbox& m : outs)
+        if (m.ctx != nullptr || m.blk != nullptr) mb_out_.push_back(m);   // an entry with neither region is unused
     if (!mb_has_in() && !mb_has_out()) return true;
     const OnDevice on_device(device_);
     if (h_err_ == nullptr) {
@@ -451,18 +454,35 @@ bool Dflash2Drafter::set_mailbox(const Mailbox& in, const Mailbox& out, std::str
     return true;
 }
 
+// One publish per inbox this tile goes to (the entry shard's context rows have one a shard above them; a block tile
+// has the one card above).  They are queued on this shard's stream, so they run one after another: the same bytes, so
+// the copy that feeds the far reader cannot disturb the one the near reader is already taking.  One region, several
+// readers (the page-locked fall-back they share) is published to once: a take does not consume it.
 void Dflash2Drafter::mb_send(bool ctx, const MbPart* parts, int np, cudaStream_t cs) const {
-    const unsigned long long* mb = ctx ? mb_out_.ctx : mb_out_.blk;
-    const unsigned cap = ctx ? mb_out_.cap_ctx : mb_out_.cap_blk;
-    if (mb == nullptr) throw std::runtime_error("dflash2: a shard publishes without a mailbox");
-    kernels::df2_mb_publish((unsigned long long*) mb, d_meta_ + 20, parts, np, cap, cs);
+    unsigned long long* once[kMbMaxOut] = {};
+    int n = 0, sent = 0;
+    for (const Mailbox& m : mb_out_) {
+        unsigned long long* mb = ctx ? m.ctx : m.blk;
+        if (mb == nullptr) continue;
+        bool again = false;
+        for (int i = 0; i < n; ++i)
+            if (once[i] == mb) { again = true; break; }
+        if (again) continue;
+        if (n < kMbMaxOut) once[n++] = mb;
+        kernels::df2_mb_publish(mb, d_meta_ + 20, parts, np, ctx ? m.cap_ctx : m.cap_blk, cs);
+        ++sent;
+    }
+    if (sent == 0) throw std::runtime_error("dflash2: a shard publishes without a mailbox");
 }
 
+// The take reads its own card's inbox (device or page-locked), and waits this tile's bound: a bigger tile spends more
+// of it on the wire, and a fall-back hop more than a peer one (kernels/dflash2.hpp, df2_mb_spin_cycles).
 void Dflash2Drafter::mb_recv(bool ctx, const MbPart* parts, int np, cudaStream_t cs) const {
     const unsigned long long* mb = ctx ? mb_in_.ctx : mb_in_.blk;
     const unsigned cap = ctx ? mb_in_.cap_ctx : mb_in_.cap_blk;
     if (mb == nullptr) throw std::runtime_error("dflash2: a shard takes without a mailbox");
-    kernels::df2_mb_take((unsigned long long*) mb, d_meta_ + 20, parts, np, cap, d_err_, cs);
+    kernels::df2_mb_take((unsigned long long*) mb, d_meta_ + 20, parts, np, cap, d_err_,
+                         kernels::df2_mb_spin_cycles(cap, ctx ? mb_in_.dev_ctx : mb_in_.dev_blk), cs);
 }
 
 bool Dflash2Drafter::mb_take_failed() {

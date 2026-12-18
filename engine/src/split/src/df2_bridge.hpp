@@ -8,8 +8,9 @@
 // the Bridge holds one core instance per shard and lane and drives a lane's shards in lockstep, so every shard of the lane sees the same
 // sequence of context chunks and rounds and their exchange tags (d_meta_[20]) stay level. The landing (the taps a draft() reads) and the
 // block's embedding staging stay on the entry card; the draft head's rows move to the selector card; the other shards take their context
-// rows and block state through the mailbox (page-locked regions the Bridge owns, bound by set_mailbox). device() is then the entry shard's
-// card and the taps' anchor is per card (anchor()).
+// rows and block state through the mailbox (bound by set_mailbox): one inbox a shard a tile, in the reading card's own device memory when
+// the directed peer edge from its writer is up - the ring's own device mailboxes, engine.cu:384-387 and 609 - and in the lane's page-locked
+// block where that edge is missing, per hop (engine.cu:233-241). device() is then the entry shard's card and the taps' anchor is per card (anchor()).
 #pragma once
 
 #include <cstdint>
@@ -28,6 +29,9 @@ constexpr int kNEmbd = 2560;
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
 constexpr int kMaxShards = 8; // FNX_DF2_SPLIT: the most shard cards (FNX_NCARD_MAX)
 
+/// FNX_DF2_SPLIT: the card spread's gate, read once here so every part of the spread asks the same question.
+bool split_gate();
+
 class Bridge {
 public:
     Bridge();
@@ -39,8 +43,11 @@ public:
     // shard - entry first, the selector card last; the gate off uses devices[0] only); lanes: drafters (one per engine lane);
     // vocab: the draft vocabulary's token ids, head_rows: those tokens' rows of output.weight (Q8_0 blocks, vocab.size() * row_bytes, host);
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
+    // peer_edge (empty: none): the engine's P2P table, card-major, so peer_edge[i * cards + j] says whether card i can store into
+    // card j's memory - the same table the engine's own probe builds (engine.cu:142-200) and holds to src/static_params.hpp. FNX_DF2_SPLIT
+    // puts a shard hop's inbox in the reader's device memory where that directed edge is up, and leaves the hop on the page-locked path where it is not.
     bool load(const std::string& pack, const std::vector<int>& devices, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
-              int head_type, std::function<void(int, float*)> embed, std::string& err);
+              int head_type, std::function<void(int, float*)> embed, std::string& err, const std::vector<char>& peer_edge = {});
     int device() const;                    // the entry shard's card (the taps' landing, the fc; the whole drafter with the gate off)
     bool sharded() const;                  // FNX_DF2_SPLIT: the round is divided between cards() shard cards
     int cards() const;                     // the shard cards: 1 with the gate off
@@ -49,6 +56,12 @@ public:
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
     uint64_t vram_bytes() const;                  // everything it holds, across its cards
     uint64_t vram_on(int card) const;             // FNX_DF2_SPLIT: ... and what sits on one card (0 for a card it does not use)
+
+    // FNX_DF2_SPLIT: how the shard exchange actually runs, per hop: the block tile goes shard (s - 1) -> s, and the entry card's
+    // context rows go 0 -> s for every shard above it. true: that inbox sits in the reading shard's own device memory, reached by a
+    // store over the peer edge; false: the hop fell back to the lane's page-locked region. mb_hops() is the same answer as one line.
+    bool mb_hop_dev(int shard, bool ctx_rows) const;
+    const std::string& mb_hops() const;
 
     // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph

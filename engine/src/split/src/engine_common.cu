@@ -1979,7 +1979,7 @@ void Engine::df2_defer(const Df2Req& r) {
     long pos = r.pos0;
     for (int done = 0; done < r.used;) {
         const int at = (int) (pos % df2::kRing), k = std::min(r.used - done, df2::kRing - at);
-        ck(cudaMemcpy(L.ring + (size_t) at * rowf, df2_tapw_ + (size_t) (r.row0 + done) * rowf, (size_t) k * rowf * 4, cudaMemcpyDeviceToHost), "df2 defer");
+        ck(cudaMemcpy(L.ring + (size_t) at * rowf, df2_tapw_[0] + (size_t) (r.row0 + done) * rowf, (size_t) k * rowf * 4, cudaMemcpyDeviceToHost), "df2 defer");
         done += k;
         pos += k;
     }
@@ -1999,7 +1999,7 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
         if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
         df2_catch_up(r.lane, r.pos0);
-        const float* src = df2_tapw_ + (size_t) r.row0 * rowf;
+        const float* src = df2_tapw_[0] + (size_t) r.row0 * rowf;
         int n = r.used;
         long p0 = r.pos0;
         if (n > df2::kRows) {   // a lookup window kept more rows than a round takes: the first ones only update the ring

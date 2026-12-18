@@ -1545,13 +1545,26 @@ namespace fnx {
 // DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows after the FFN half of the tapped layers, inside the window's graph
 void Engine::df2_tap_window(int l, int T) {
     if (!df2_ || df2_slot_[(size_t) l] < 0) return;
-    CardBuf& b = *cb_[0];
-    ck(cudaSetDevice(b.dev), "set");
-    df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    // FNX_DF2_SPLIT: with the drafter sharded every card taps its own copy of the window's rows: card 0's feeds the fc,
+    // the others keep their shard's taps anchor (the staging behind Bridge::anchor) current for the round's copy.
+    const int nc = df2_->sharded() ? NCARD : 1;   // gate off: card 0 only, exactly as before
+    for (int c = 0; c < nc; ++c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "set");
+        df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_[c], (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    }
 }
 
 void Engine::df2_attach(df2::Bridge& br) {
-    if (br.device() != cb_[0]->dev) throw std::runtime_error("df2_attach: the drafter is not on the first card");
+    if (br.sharded()) {
+        // FNX_DF2_SPLIT: the placement the engine accepts for the spread: one shard a card, in the engine's own card order
+        // (the entry shard where the taps are - card 0 - and the selector shard last, where the head rows sit)
+        if (br.cards() != NCARD) throw std::runtime_error("df2_attach: FNX_DF2_SPLIT wants one shard on every card: " + std::to_string(br.cards()) + " shard(s) for " + std::to_string(NCARD) + " cards");
+        for (int c = 0; c < NCARD; ++c)
+            if (br.card_of(c) != cb_[c]->dev)
+                throw std::runtime_error("df2_attach: shard " + std::to_string(c) + " sits on card " + std::to_string(br.card_of(c)) + ", but the engine's card " + std::to_string(c) + " is card " + std::to_string(cb_[c]->dev));
+    } else if (br.device() != cb_[0]->dev)
+        throw std::runtime_error("df2_attach: the drafter is not on the first card");
     if (br.lanes() < (int) lanes_.size()) throw std::runtime_error("df2_attach: fewer drafters than lanes");
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
     df2_slot_.assign((size_t) NL, -1);
@@ -1561,7 +1574,11 @@ void Engine::df2_attach(df2::Bridge& br) {
         df2_slot_[(size_t) l] = (int) i;
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
-    df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    df2_tapw_[0] = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    for (int c = 1; br.sharded() && c < NCARD; ++c) {   // FNX_DF2_SPLIT: a tap buffer a shard card (their window graphs carry the tap kernels)
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        df2_tapw_[c] = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    }
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }

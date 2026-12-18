@@ -151,6 +151,7 @@ public:
     // segment into a host ring per lane that the drafter takes at its first round
     void df2_attach(df2::Bridge& br);
     bool df2_on() const { return df2_ != nullptr; }
+    bool df2_sharded() const { return df2_ != nullptr && df2_->sharded(); }   // FNX_DF2_SPLIT: the round divided over the cards
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
         int tokens[df2::kDrafts] = {};
@@ -458,11 +459,12 @@ private:
     // DFlash2 state
     df2::Bridge* df2_ = nullptr;
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
-    float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
+    float* df2_tapw_[NCARD] = {};   // FNX_DF2_SPLIT: per shard card: [MAXT][kTaps][N], the last window's taps (gate off: only [0], the drafter's card)
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)
         cudaEvent_t g0 = nullptr, g1 = nullptr;   // df2_draft's GPU-span stamps, recorded on this lane's drafter stream (metrology)
+        cudaEvent_t sg0[df2::kMaxShards] = {}, sg1[df2::kMaxShards] = {};   // FNX_DF2_SPLIT: the same span stamps per shard card; the round's GPU span is the slowest shard's (same seam numbers, no new CSV fields)
     };
     std::vector<Df2Lane> df2_lane_;
     int df2_seg_end_ = 0;            // the position one past the current prefill() call's last row

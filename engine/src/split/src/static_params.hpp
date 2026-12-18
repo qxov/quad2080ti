@@ -159,6 +159,30 @@ constexpr bool IRON_P2P[4][4] = {
 constexpr bool IRON_P2P_RING = true;             // peer_on: the ring's links are peers, so the rings push
 constexpr bool IRON_P2P_FULLMESH = false;        // not every pair: no pushed mailboxes, no pf_peer device buffers
 constexpr bool IRON_P2P_BFLY = true;             // the butterfly's partner links are all peers
+// the link CLASS of every visible pair (engine.cu's ring partners come from this table, not from an index
+// formula): nvidia-smi topo -m on this stand (2026-12-18), visible order 3,0,1,2 - C0=nv3, C1=nv0, C2=nv1,
+// C3=nv2. NVLink NV2 (two links, ~45 GB/s each way): C0<->C1 (nv3<->nv0) and C2<->C3 (nv2<->nv1). PCIe PHB:
+// C1<->C2 (nv0<->nv1, x16, NUMA0, 12-15 GB/s) and C0<->C3 (nv3<->nv2, x8, NUMA1). SYS (UPI, no P2P at all):
+// C0<->C2 and C1<->C3. The class decides which pairs the sums may cross; a SYS pair has no P2P, and the
+// probe's expected answer IRON_P2P is exactly this table's non-SYS view - asserted below, and the live
+// cudaDeviceCanAccessPeer probe must reproduce IRON_P2P (engine.cu) or the start aborts.
+enum : int { IRON_LINK_SYS = 0, IRON_LINK_X8 = 1, IRON_LINK_X16 = 2, IRON_LINK_NVLINK = 3 };
+constexpr int IRON_LINK[4][4] = {
+    /* 0 */ {IRON_LINK_SYS,      IRON_LINK_NVLINK, IRON_LINK_SYS,      IRON_LINK_X8     },
+    /* 1 */ {IRON_LINK_NVLINK,   IRON_LINK_SYS,    IRON_LINK_X16,      IRON_LINK_SYS    },
+    /* 2 */ {IRON_LINK_SYS,      IRON_LINK_X16,    IRON_LINK_SYS,      IRON_LINK_NVLINK },
+    /* 3 */ {IRON_LINK_X8,       IRON_LINK_SYS,    IRON_LINK_NVLINK,   IRON_LINK_SYS    },
+};
+inline const char* iron_link_name(int cls) {
+    return cls == IRON_LINK_NVLINK ? "nvlink" : cls == IRON_LINK_X16 ? "x16" : cls == IRON_LINK_X8 ? "x8" : "sys";
+}
+constexpr bool iron_link_agrees_with_p2p() {   // the two tables are one topology seen twice
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            if ((IRON_LINK[i][j] != IRON_LINK_SYS) != IRON_P2P[i][j]) return false;
+    return true;
+}
+static_assert(iron_link_agrees_with_p2p(), "IRON_LINK and IRON_P2P must agree: a SYS pair is a no-peer pair");
 
 // ---------------------------------------------------------------------------
 // Model: the GGUF's geometry and knobs (read from the file's own metadata on 2026-12-09). The load-time checks in

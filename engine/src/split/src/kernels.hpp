@@ -370,7 +370,18 @@ struct Ring {
     void* pk = nullptr;
     void* peer_pk[NCARD] = {};
     bool peer = false;
-    bool bfly = false;   // FNX_BFLY: the two-hop butterfly sum over the fast 4-cycle (needs pk and the partner peer edges)
+    bool bfly = false;   // FNX_BFLY / FNX_RING_TOPO=bfly: the two-hop butterfly sum over the fast 4-cycle (needs pk and the partner peer edges)
+    // the partners chosen at attach from the pinned link-CLASS table (stat::IRON_LINK), not an index formula:
+    // np the NVLink-class partner, pp the PCIe one (x16 for the hubs, x8 for the leaves); is_hub: one of the
+    // two x16 hubs of the five-step form (FNX_RING_TOPO=5s)
+    int np = -1, pp = -1;
+    int pp_np = -1;           // pp's own NVLink partner (the butterfly's fourth value: the word its partner relayed)
+    bool is_hub = false;
+    bool five_s = false;      // the five-step sum can run: pk plus the hub/leaf shape with live partner edges
+    bool five_push[3] = {};   // per stage edge (0 leaf -> hub, 1 hub <-> hub, 2 hub -> leaf): true stores the
+                              // word into the reader's mailbox (every wait stays local), false stages it in the
+                              // writer's own mailbox for the reader's remote LOAD (a link with no push direction)
+    int topo = 0;             // FNX_RING_TOPO: 0 ring (default, k_ring), 1 bfly, 2 5s (parsed once at attach)
     unsigned* err;       // bit 1: a peer's value never came; bit 2: a NaN or inf (on the fp16 ring: a value past its
                          // range); bit 4: an hc read's grid barrier timed out; bit 16: a NaN or inf among the head's
                          // logits (the window's argmax)

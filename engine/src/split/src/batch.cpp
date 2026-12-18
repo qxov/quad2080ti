@@ -290,7 +290,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
-    static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", 2.5);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
+    // one lane's drafter round (about 3 ms alone, overlapped between lanes).  FNX_DF2_SPLIT: the round is divided between four
+    // cards - the entry card's fc + two layers and the selector card's layer + head + top-k + selector each land near 1.2 ms
+    // and the boundary hops add little, so a sharded round is priced at about half the single-card one (an estimate, not a
+    // measurement: FNX_DF2_CALL_MS overrides it, and the seam rows' d1enq_ms / d1sync_ms say what one really costs)
+    static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", e_.df2_sharded() ? 1.5 : 2.5);
     for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
     std::vector<int> plan;

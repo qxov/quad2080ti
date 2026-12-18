@@ -955,12 +955,24 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             cap_stat[2].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         }
         const auto l0 = std::chrono::steady_clock::now();
+        std::atomic<float> up_max[NCARD], gl_max[NCARD], dn_max[NCARD];
+        for (int c = 0; c < NCARD; ++c) up_max[c] = gl_max[c] = dn_max[c] = 0.f;
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
+            const auto tu = std::chrono::steady_clock::now();
             upload(c, b, m_.cards[c]);
+            const auto tg = std::chrono::steady_clock::now();
             ck(cudaGraphLaunch(b.win_graphs[T].exec, b.st), "graph launch");
+            const auto td = std::chrono::steady_clock::now();
             download(c, b, m_.cards[c]);
+            const auto te2 = std::chrono::steady_clock::now();
+            up_max[c] = std::chrono::duration<double, std::milli>(tg - tu).count();
+            gl_max[c] = std::chrono::duration<double, std::milli>(td - tg).count();
+            dn_max[c] = std::chrono::duration<double, std::milli>(te2 - td).count();
         });
+        float u = 0.f, g = 0.f, d = 0.f;
+        for (int c = 0; c < NCARD; ++c) { u = std::max(u, up_max[c].load()); g = std::max(g, gl_max[c].load()); d = std::max(d, dn_max[c].load()); }
+        last_upload_ms = u, last_graphlaunch_ms = g, last_download_ms = d;
         last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
     }
     unsigned err = 0;
@@ -1533,6 +1545,7 @@ void Engine::draft_rows_pre(const std::vector<const float*>& src, int T, const s
     draft_t0_ = std::chrono::steady_clock::now();
     // the tokens' embeddings (Q8_0 rows of the main table; the token after row t sits at cell pos0 + t + 1)
     for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
+    last_draft_embed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - draft_t0_).count();
     h_.mtp_ctl[0] = pos0;
     h_.mtp_ctl[1] = (int) ring_tag();
     // the penalized tokens in each card's slice of the draft vocabulary: {k, indexes, counts}
@@ -1598,11 +1611,14 @@ void Engine::draft_rows_pre(const std::vector<const float*>& src, int T, const s
             ck(cudaMemcpyAsync(h_.mtp_tk_err + c, b.mtp_tk_err, 4, cudaMemcpyDeviceToHost, b.st), "draft top err");
         }
     });
+    draft_t_pre_ = std::chrono::steady_clock::now();
+    last_draft_enq_ms = std::chrono::duration<double, std::milli>(draft_t_pre_ - draft_t0_).count();
 }
 
 int Engine::draft_rows_post(bool cands) {
     unsigned err = 0;
     float gpu_ms = 0.f;
+    const auto ts0 = std::chrono::steady_clock::now();
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         ck(cudaStreamSynchronize(cb_[c]->st), "draft sync");
@@ -1611,6 +1627,7 @@ int Engine::draft_rows_post(bool cands) {
         ck(cudaEventElapsedTime(&ms, cb_[c]->ev0, cb_[c]->ev1), "event time");
         gpu_ms = std::max(gpu_ms, ms);
     }
+    last_draft_sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
     last_draft_gpu_ms = gpu_ms;
     if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft: ") + e);
     int best = 0;

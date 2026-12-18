@@ -122,6 +122,12 @@ public:
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
+    // The round-seam breakdown for the draft path: pre's embed loop, pre's enqueue, post's sync wait. The merge
+    // and vocab lookup are what is left of last_draft_ms after these three.
+    double last_draft_embed_ms = 0.0, last_draft_enq_ms = 0.0, last_draft_sync_ms = 0.0;
+    // verify()'s launch split: the upload loop, the graph launches, the download enqueues (max over the cards'
+    // pool threads; the three sum to last_launch_ms up to the pool's own cost).
+    double last_upload_ms = 0.0, last_graphlaunch_ms = 0.0, last_download_ms = 0.0;
     // DFlash2 (df2_bridge.hpp), in place of the draft layer: attach the loaded Bridge after the Engine is made and before warm_graphs() (the window
     // graphs then carry the tap kernels). Lane i's drafter is Bridge lane i. Windows (verify, verify_rows) tap their rows on the drafter's card; after
     // the commit, df2_draft gives the drafts for the next window from the kept rows. Prompt reads (prefill) tap the last 2048 positions of each
@@ -486,6 +492,7 @@ private:
                         const Penalties::Row* pen, bool cands);
     int draft_rows_post(bool cands);
     std::chrono::steady_clock::time_point draft_t0_;
+    std::chrono::steady_clock::time_point draft_t_pre_;   // when draft_rows_pre finished its enqueue (breakdown)
     int draft_pending_ = 0;   // the T of a begun-but-not-finished draft (FNX_OV_ORDER), 0 when none is pending
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer

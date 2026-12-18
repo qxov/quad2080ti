@@ -467,15 +467,20 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::FILE* seam = std::getenv("FNX_SEAM_LOG") ? std::fopen(std::getenv("FNX_SEAM_LOG"), "a") : nullptr;
     std::chrono::steady_clock::time_point tv2{}, ta{}, te{}, tc{}, td1{}, tlk{}, tch{};
     double seam_verify = 0.0, seam_embed = 0.0, seam_launch = 0.0, seam_gpu = 0.0, seam_commit = 0.0, seam_draft1 = 0.0;
+    double seam_upload = 0.0, seam_graphl = 0.0, seam_download = 0.0;      // launch's split (verify)
+    double seam_d1e = 0.0, seam_d1q = 0.0, seam_d1s = 0.0;                 // draft1's embed/enqueue/sync split
+    double seam_che = 0.0, seam_chs = 0.0, seam_chq = 0.0;                 // the MTP chain's embed/sync/enqueue sums
     if (seam)
-        std::fputs("round,T,verify_ms,embed_ms,launch_ms,gpu_ms,accept_ms,emit_ms,commit_ms,draft1_ms,lookup_ms,chain_ms,seam_ms,note\n", seam);
+        std::fputs("round,T,verify_ms,embed_ms,launch_ms,upload_ms,graphlaunch_ms,download_ms,gpu_ms,accept_ms,emit_ms,commit_ms,"
+                   "draft1_ms,d1embed_ms,d1enq_ms,d1sync_ms,lookup_ms,chain_ms,chainembed_ms,chainsync_ms,seam_ms,note\n", seam);
     auto seamrow = [&](int T_, const char* note) {
         if (!seam) return;
         auto msb = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count(); };
-        std::fprintf(seam, "%lld,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s\n",
-                     (long long) st.rounds, T_, seam_verify, seam_embed, seam_launch, seam_gpu,
-                     msb(tv2, ta), msb(ta, te), seam_commit, seam_draft1, msb(td1, tlk), msb(tlk, tch), msb(tv2, tch), note);
+        std::fprintf(seam, "%lld,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s\n",
+                     (long long) st.rounds, T_, seam_verify, seam_embed, seam_launch, seam_upload, seam_graphl, seam_download,
+                     seam_gpu, msb(tv2, ta), msb(ta, te), seam_commit, seam_draft1, seam_d1e, seam_d1q, seam_d1s,
+                     msb(td1, tlk), msb(tlk, tch), seam_che, seam_chs, msb(tv2, tch), note);
         std::fflush(seam);
     };
     Finish fin = Finish::length;
@@ -512,6 +517,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.launch_ms += e_.last_launch_ms;
         tv2 = std::chrono::steady_clock::now();
         seam_verify = v_ms, seam_embed = e_.last_embed_ms, seam_launch = e_.last_launch_ms, seam_gpu = e_.last_gpu_ms;
+        seam_upload = e_.last_upload_ms, seam_graphl = e_.last_graphlaunch_ms, seam_download = e_.last_download_ms;
         int n = 1;
         if (!sample) {
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
@@ -626,6 +632,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             if (!pre_done) {
                 d1 = e_.draft_finish(false);
                 seam_draft1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdb).count();
+                seam_d1e = e_.last_draft_embed_ms, seam_d1q = e_.last_draft_enq_ms, seam_d1s = e_.last_draft_sync_ms;
                 st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
             } else {   // cannot happen: pre_done and done agree - keep it loud just in case
                 throw std::runtime_error("FNX_OV_ORDER: the pre-scan and the emit disagreed about the stop");
@@ -648,11 +655,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const int k = !adapt ? K_ : std::min(K_, chain_len(DRAFT_CALL_MS) + (++mtp_chains % 4 ? 0 : 1));
             mtp_round = true;
             drafts = {d1}, qs = {std::move(q1)};
+            seam_che = seam_chs = seam_chq = 0.0;
             for (int j = 1; j < k; ++j) {
                 if (pen_drafts) pen_seq.push_back(drafts.back());
                 Dist q;
                 drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q));
                 qs.push_back(std::move(q));
+                seam_che += e_.last_draft_embed_ms, seam_chs += e_.last_draft_sync_ms, seam_chq += e_.last_draft_enq_ms;
             }
             tch = std::chrono::steady_clock::now();
             seamrow(n, "ov-mtp");
@@ -723,6 +732,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
         td1 = std::chrono::steady_clock::now();
         seam_draft1 = e_.last_draft_ms;
+        seam_d1e = e_.last_draft_embed_ms, seam_d1q = e_.last_draft_enq_ms, seam_d1s = e_.last_draft_sync_ms;
         if (!speculate) {
             drafts.clear(), qs.clear();
             tlk = tch = td1; seamrow((int) rows.size(), "nospec");

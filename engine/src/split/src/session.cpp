@@ -729,17 +729,25 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (df2) {
             if (!speculate) {
                 drafts.clear(), qs.clear();
+                seam_draft1 = 0.0, seam_d1e = seam_d1q = seam_d1s = 0.0, seam_che = seam_chs = seam_chq = 0.0;
+                td1 = tlk = tch = std::chrono::steady_clock::now();   // no drafter call this round: the seam ends where the round does
+                seamrow((int) rows.size(), "df2-nospec");
                 continue;
             }
             std::vector<Engine::Df2Req> rq(1);
             rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
             e_.df2_draft(rq);
             st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
+            td1 = std::chrono::steady_clock::now();
+            seam_draft1 = e_.last_df2_ms;   // the DFlash2 call is this round's draft #1; its embed/enqueue/sync split is not priced apart
+            seam_d1e = seam_d1q = seam_d1s = 0.0, seam_che = seam_chs = seam_chq = 0.0;
             const int d1 = rq[0].tokens[0];
             drafts = lookup(ctx, d1);   // a lookup that begins with the drafter's first draft goes on from there, as it does behind the draft layer's
+            tlk = std::chrono::steady_clock::now();
             if (!drafts.empty()) {
                 ++st.lookup_rounds;
                 qs.assign(drafts.size(), Dist{});
+                tch = tlk; seamrow((int) rows.size(), "df2-lookup");
                 continue;
             }
             int kmax = 0;
@@ -754,6 +762,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             mtp_round = k > 0;
             drafts.assign(rq[0].tokens, rq[0].tokens + k);
             qs.assign(drafts.size(), Dist{});
+            tch = tlk; seamrow((int) rows.size(), "df2");   // the chain here is only the confidence cut over the drafter's own rows: chain_ms stays 0
             continue;
         }
         Dist q1;

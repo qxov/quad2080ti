@@ -48,6 +48,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     auto fr = [](void* p) { if (p) cudaFree(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
+    if (h_err_) cudaFreeHost(h_err_);   // FNX_DF2_SPLIT: the shard mailbox's error word
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
@@ -274,6 +275,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err,
               " of " + std::to_string(L_);
         return false;
     }
+    if (!is_shard_) { shard_.l0 = 0; shard_.l1 = L_; shard_.fc = shard_.sel = true; }   // the whole drafter is its own single shard
     // FNX_DF2_SPLIT: keep only this shard's tensors and pack them from 0 (the pack's own offsets stay in file_off for the
     // read below).  Safe because a tiled matrix keeps its qs plane and its d plane inside its own bytes, and every user
     // of a tensor goes through find() with the (new) offset.
@@ -373,38 +375,97 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
-    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) && dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
-              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
-              dev(&xc_, B * N_) && dev(&dyn_, B * 640) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
-              dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
-              dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-    ok = ok && dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
-    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+    // FNX_DF2_SPLIT: a shard allocates only what its part of the round touches.  With the gate off the drafter is its own
+    // single shard (l0 = 0, l1 = L_, fc and sel), so every condition is true and this is the allocation it always made.
+    const bool blk = !is_shard_ || shard_.l1 > shard_.l0;     // runs the block layers [l0, l1)
+    const bool fcc = !is_shard_ || shard_.fc;                 // the context fc and the taps' landing buffer
+    const bool selc = !is_shard_ || shard_.sel;               // the draft head, the top-k and the candidate selector
+    bool ok = dev(&d_meta_, 32) && (!selc || dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096)) && (!selc || dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096)) &&
+              (!blk || dev(&xqp_, (size_t) 5 * N_ * 8 + 4096)) && (!blk || dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64)) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) &&
+              (!blk || dev(&rt_ctx_, 2 * B * 128)) && dev(&rope_inv_, 64) &&
+              (!fcc || dev(&fcy_, B * N_)) && dev(&hctx_, B * N_) && (!blk || dev(&kc_, B * NKV_ * HD_)) && (!blk || dev(&vc_, B * NKV_ * HD_)) &&
+              (!blk || (dev(&h_, B * N_) && dev(&xn_, B * N_))) &&
+              (!blk || (dev(&xc_, B * N_) && dev(&dyn_, B * 640) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_))) &&
+              (!blk || (dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_))) &&
+              (!blk || (dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_))) &&
+              (!selc || (dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16))) &&
+              (!selc || (dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2)));
+    ok = ok && (!fcc || dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_));
+    for (int l = shard_.l0; ok && l < shard_.l1; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
-    h_out_ = (int32_t*) hd;
-    out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
-    out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
-    rt_blk_ = rt_ctx_ + B * 128;
-    cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
+    if (selc) {   // the selector writes the 7 picks here; the shards before it have nothing to hand back
+        if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+        h_out_ = (int32_t*) hd;
+        out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
+        out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    }
+    if (blk) {
+        rt_blk_ = rt_ctx_ + B * 128;
+        cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
+    }
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
-    vram_ += (uint64_t) kRing * 8;
-    cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
+    if (shard_.l1 > shard_.l0) {   // the ring slots of the layers this shard runs
+        if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
+        vram_ += (uint64_t) kRing * 8;
+        cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
+    }
     for (int64_t& t : slot_pos_) t = -1;
     init_ring_log();
-    cudaMemset(xqp_, 0, (size_t) 5 * N_ * 8 + 4096);
-    cudaMemset(xdp_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
+    if (blk) {
+        cudaMemset(xqp_, 0, (size_t) 5 * N_ * 8 + 4096);
+        cudaMemset(xdp_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
+    }
     cudaMemset(xqc_, 0, (size_t) 5 * N_ * 8 + 4096);
     cudaMemset(xdc_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
-    for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
+    for (int l = shard_.l0; l < shard_.l1; ++l) { cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
     return cudaDeviceSynchronize() == cudaSuccess;
+}
+
+// FNX_DF2_SPLIT: the shard exchange.  The regions live in the Bridge's page-locked block (mapped, so every card reaches
+// them); this drafter keeps its own error word, mapped too, so a round can ask after the sync without another copy.
+bool Dflash2Drafter::set_mailbox(const Mailbox& in, const Mailbox& out, std::string& err) {
+    mb_in_ = in;
+    mb_out_ = out;
+    if (!mb_has_in() && !mb_has_out()) return true;
+    const OnDevice on_device(device_);
+    if (h_err_ == nullptr) {
+        void* hd = nullptr;
+        void* dd = nullptr;
+        if (!mapped(sizeof(unsigned), &hd, &dd)) {
+            (void) cudaGetLastError();
+            err = "dflash2: the shard mailbox's error word does not fit in pinned memory";
+            return false;
+        }
+        h_err_ = (unsigned*) hd;
+        d_err_ = (unsigned*) dd;
+    }
+    return true;
+}
+
+void Dflash2Drafter::mb_send(bool ctx, const MbPart* parts, int np, cudaStream_t cs) const {
+    const unsigned long long* mb = ctx ? mb_out_.ctx : mb_out_.blk;
+    const unsigned cap = ctx ? mb_out_.cap_ctx : mb_out_.cap_blk;
+    if (mb == nullptr) throw std::runtime_error("dflash2: a shard publishes without a mailbox");
+    kernels::df2_mb_publish((unsigned long long*) mb, d_meta_ + 20, parts, np, cap, cs);
+}
+
+void Dflash2Drafter::mb_recv(bool ctx, const MbPart* parts, int np, cudaStream_t cs) const {
+    const unsigned long long* mb = ctx ? mb_in_.ctx : mb_in_.blk;
+    const unsigned cap = ctx ? mb_in_.cap_ctx : mb_in_.cap_blk;
+    if (mb == nullptr) throw std::runtime_error("dflash2: a shard takes without a mailbox");
+    kernels::df2_mb_take((unsigned long long*) mb, d_meta_ + 20, parts, np, cap, d_err_, cs);
+}
+
+bool Dflash2Drafter::mb_take_failed() {
+    if (h_err_ == nullptr || (*h_err_ & 32u) == 0) return false;
+    *h_err_ &= ~32u;
+    ++mb_timeouts_;
+    return true;
 }
 
 bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err) {
@@ -413,7 +474,8 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_w_ = head_w;
     head_type_ = head_type;
     n_dvocab_ = head_rows;
-    if (!vocab.empty()) {
+    const bool selc = !is_shard_ || shard_.sel;   // FNX_DF2_SPLIT: only the shard that runs the head needs its rows and logits
+    if (!vocab.empty() && selc) {
         n_dvocab_ = (int64_t) vocab.size();
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
@@ -423,6 +485,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
             cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         }
     }
+    if (!selc) { bound_ = true; return true; }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
@@ -722,6 +785,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     if (parent.blob_ == nullptr) { err = "dflash2: the parent drafter has no pack loaded"; return false; }
     device_ = parent.device_;
     const OnDevice on_device(device_);
+    is_shard_ = parent.is_shard_; shard_ = parent.shard_;   // FNX_DF2_SPLIT: a lane's shard of the same card
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
@@ -735,6 +799,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
+    if (is_shard_ && !shard_.sel) { bound_ = true; return true; }   // FNX_DF2_SPLIT: only the head shard keeps draft logits
     if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
